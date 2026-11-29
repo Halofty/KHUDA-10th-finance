@@ -1,0 +1,20 @@
+{
+  "execution_date": "2026-11-30",
+  "data_problems": [],
+  "targets": [
+    {"as_of": "2026-11-27", "execution_date": "2026-11-30", "ticker": "000001", "target_weight": 0, "strategy_version": "week2-demo"},
+    {"as_of": "2026-11-27", "execution_date": "2026-11-30", "ticker": "000002", "target_weight": 0.5, "strategy_version": "week2-demo"}
+  ],
+  "quotes": {
+    "000001": {"date": "2026-11-30", "price": 10000, "halted": false, "lower_limit": 7000, "upper_limit": 13000},
+    "000002": {"date": "2026-11-30", "price": 15000, "halted": false, "lower_limit": 10500, "upper_limit": 19500}
+  },
+  "account": {
+    "positions": {"000001": 2}, "sellable": {"000001": 2},
+    "cash_available": 30000, "market_values": {"000001": 20000}
+  },
+  "plans": [
+    {"ticker": "000001", "side": "sell", "quantity": 2, "limit_price": 10000},
+    {"ticker": "000002", "side": "buy", "quantity": 1, "limit_price": 15000}
+  ]
+}

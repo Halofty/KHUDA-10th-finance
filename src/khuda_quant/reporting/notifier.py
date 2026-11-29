@@ -1,2 +1,95 @@
 # 알림 — settings.yaml의 notify(채널·보낼 이벤트), 주소는 .env (SLACK_WEBHOOK_URL 없으면 출력만)
 # - 보내기 전에 키·토큰·계좌번호를 가린다. 설정이나 환경변수를 통째로 넣지 않는다
+# 이벤트 이름과 짧은 메시지만 전달하고, 외부 알림 실패 시에도 주문을 다시 시도하지 않는다.
+
+from collections.abc import Mapping
+import os
+import re
+from urllib.parse import urlsplit
+
+import requests
+
+
+EVENTS = frozenset({"plan", "order", "fill", "error", "mismatch", "skip", "daily_report"})
+MASK = "[REDACTED]"
+SECRET_NAMES = (
+    "KIS_APP_KEY", "KIS_APP_SECRET", "KIS_ACCT_STOCK", "KIS_PAPER_APP_KEY",
+    "KIS_PAPER_APP_SECRET", "KIS_PAPER_ACCT_STOCK", "KIS_HTS_ID", "KIS_ACCESS_TOKEN",
+    "KIS_TOKEN", "KRX_ID", "KRX_PW", "SLACK_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN",
+)
+_LABEL = re.compile(
+    r'''(?i)((?:"|')?(?:kis_(?:paper_)?(?:app_(?:key|secret)|acct_stock|(?:access_)?token)|'''
+    r'''authorization|(?:access|refresh)[_ -]?token|token|app[_ -]?(?:key|secret)|'''
+    r'''api[_ -]?key|client[_ -]?secret|password|passwd|secret|'''
+    r'''account(?:[_ -]?(?:no|number))?|cano|my_acct(?:_stock)?|my_paper_stock|'''
+    r'''my_(?:app|sec|token)|paper_(?:app|sec)|slack_webhook_url|krx_pw)(?:"|')?\s*[:=]\s*)'''
+    r'''(?:"[^"\n]*"|'[^'\n]*'|[^\s,;\]\}]+)'''
+)
+
+
+def redact(message: str, environ: Mapping | None = None) -> str:
+    """환경변수의 비밀값 및 문자열에 섞인 인증 정보·계좌번호를 가린다."""
+    if not isinstance(message, str):
+        raise TypeError("알림에는 문자열 메시지만 전달합니다")
+    environ = os.environ if environ is None else environ
+    values = {environ.get(name) for name in SECRET_NAMES} - {None, ""}
+    # 긴 값을 먼저 대체해야 같은 접두어를 갖는 키도 원문이 남지 않는다.
+    for value in sorted(values, key=len, reverse=True):
+        message = message.replace(value, MASK)
+    message = re.sub(r"(?i)\bbearer\s+[^\s,;'\"\]}]+", f"Bearer {MASK}", message)
+    message = re.sub(r"https://hooks\.slack(?:-gov)?\.com/services/[^\s;'\"<>]+", MASK, message)
+    message = _LABEL.sub(lambda m: m.group(1) + MASK, message)
+    # 국내 계좌 앞 8자리 또는 8자리+상품코드. 6자리 종목코드는 그대로 둔다.
+    return re.sub(r"(?<!\d)\d{8}(?:[- ]?\d{2})?(?!\d)", MASK, message)
+
+
+def _slack_webhook(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    return (parsed.scheme == "https" and parsed.netloc in {"hooks.slack.com", "hooks.slack-gov.com"}
+            and parsed.path.startswith("/services/") and not parsed.query and not parsed.fragment)
+
+
+class Notifier:
+    """설정된 이벤트만 Slack으로 전달한다. 주소가 없으면 화면에만 출력한다."""
+
+    def __init__(self, config=None, *, environ=None, output=print, post=None):
+        config = {} if config is None else config
+        if not isinstance(config, Mapping):
+            raise ValueError("notify는 설정 표여야 합니다")
+        self.channel = config.get("channel", "stdout")
+        if self.channel not in ("stdout", "slack"):
+            raise ValueError("notify.channel은 stdout 또는 slack을 사용합니다")
+        # PyYAML의 기본 로더는 따옴표 없는 on 키를 True로 읽을 수 있다.
+        selected = config.get("on", config.get(True, sorted(EVENTS)))
+        if not isinstance(selected, (list, tuple)) or any(not isinstance(event, str) or event not in EVENTS for event in selected):
+            raise ValueError("알 수 없는 알림 이벤트 설정")
+        self.events = frozenset(selected)
+        self.environ = os.environ if environ is None else environ
+        self.output = output
+        self.post = requests.post if post is None else post
+
+    def send(self, event: str, message: str) -> bool:
+        if event not in EVENTS:
+            raise ValueError("알 수 없는 알림 이벤트")
+        if not isinstance(message, str):
+            raise TypeError("알림에는 설정이나 환경변수 표 대신 문자열 메시지를 전달합니다")
+        if event not in self.events:
+            return False
+        message = redact(f"[{event}] {message}", self.environ)
+        url = self.environ.get("SLACK_WEBHOOK_URL", "")
+        if self.channel == "stdout" or not url:
+            self.output(message)
+            return True
+        # Slack 주소가 아니거나 전송에 실패하면 URL/원본 예외를 출력하지 않는다.
+        if _slack_webhook(url):
+            try:
+                response = self.post(url, json={"text": message}, timeout=5, allow_redirects=False)
+                if 200 <= response.status_code < 300:
+                    return True
+            except requests.RequestException:
+                pass
+        self.output(f"[알림 전송 실패] {message}")
+        return False

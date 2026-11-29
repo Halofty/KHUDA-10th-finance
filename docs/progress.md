@@ -69,3 +69,52 @@ with closing(connect("data/operations.sqlite3")) as connection:
 - 변경 파일이 겹치지 않아 기존 운영 코드와 설명 주석을 그대로 보존했다.
 - 예시 시세와 데이터 테스트를 포함한 전체 테스트 **71개 통과**(Python 3.12.4).
 - README의 시세 수집 예시를 현재 실행 인자에 맞게 갱신했다.
+
+### 26.11.28. 운영 2주차 로컬 구현
+
+기준: `main`의 `b553f64`, 11/24 전략 요구사항 명세 포함. 작업 브랜치 `codex/week2-operations`.
+
+- `risk_gate.py`: STOP, 시세 검증 결과 및 거래 가능 정보, 일일 주문 건수·주문당 원금,
+  종목 중복·정수 수량, 매수 가능 금액·매도 가능 수량을 검사한다. 필요한 정보나 한도가 없으면 차단한다.
+- `store/db.py`: 1주차의 7개 테이블을 그대로 사용한다. 실행 시작/종료, 목표·계획 저장,
+  사전 점검 사유, 요청 전 기록·응답·체결·잔고·대조, 한국 날짜 기준 일일 요청 건수 조회를 추가했다.
+  매수 계획 갱신은 동일 ID로 처리하며 이미 요청한 행은 덮어쓰지 않는다.
+- `notifier.py`: 설정 이벤트별 Slack 알림/화면 출력, 인증정보·계좌번호 가리기.
+  실제 Slack 주소가 없으면 화면에만 출력하고, 전송 실패 시 비밀 URL이나 원본 예외를 남기지 않는다.
+- `jobs/rebalance.py`: Windows/Linux 중복 실행 잠금, 기본 plan 모드, 명시적인 live 확인,
+  매도 전 계획 점검 → 매도/체결 → 잔고·현금 재조회 → 매수 재계산 및 재점검 → 매수/체결 → 잔고 대조.
+  미확정 요청은 재전송 없이 중단하고 후속 복원 대상으로 남긴다.
+- `config/settings.yaml`: 전략 요구사항에 정해진 주문 가능 시간 `09:15~15:10`만 반영했다.
+  주문 한도, 구체적인 체결 정책, 알림 채널의 실제 사용 값은 합의 전이라 설정하지 않았다.
+- `tests/test_kis_client.py`: Windows에서도 테스트용 임시 홈에만 가짜 설정을 생성하도록 보완했다.
+  POSIX의 0600 권한 검사는 POSIX에서 유지하며 Windows ACL 검증은 이번 범위에 포함하지 않는다.
+
+연결할 모듈의 입력/출력 약속 (운영에서 제안한 인터페이스, 각 담당의 실제 함수와 연결 시 검토):
+
+| `jobs/rebalance.py`의 `Services` 메서드 | 받을 값/돌려줄 값 | 담당 |
+| --- | --- | --- |
+| `refresh_prices(execution_date, settings)` | 시세 관련 자료, `quotes`(티커별 현재가·날짜·halted·상하한가 가격), `data_problems`(검증 사유 목록, 없으면 빈 목록) | 데이터·주문 |
+| `target_weights(market, execution_date, settings)` | `as_of, execution_date, ticker, target_weight, strategy_version` 표 | 전략·백테스트 |
+| `account(tickers)` | `positions`·`sellable`(티커별 정수 주), `cash_available`(계좌의 보수적인 주문 가능 금액), `market_values`(티커별 평가액) | 주문 |
+| `order_plans(targets, market, account, settings, side=None)` | `ticker, side`(`buy`/`sell`), `quantity`, `limit_price`(시장가면 NULL) 표. `side='buy'` 재호출은 매수만 산출 | 데이터 |
+| `quote(ticker)`, `place(plan)` | 최신 거래 가능 정보, 요청 응답 `status`, `order_no` | 주문 |
+| `track(connection, plan_id, order_id, order_no, plan, policy)` | `{complete: bool, fills: [...]}`. 체결은 `fill_seq, quantity, price, filled_at`; 취소/정정 요청 기록은 `db` 함수 사용. `complete`는 잔여 주문이 종료됐음을 의미 | 주문 |
+| `reconcile(before, after, fills)` | 잔고 차이 목록(일치 시 `[]`) | 데이터 |
+
+`--env paper/live`와 KIS 내부 `demo/real`은 `Services.broker_env`로 대응한다.
+실제 거래 연결의 `trade`는 해당 환경, 거래일·시간대, 명시적인 운용/체결 설정을 확인한다.
+계획은 매도 결과를 가정하지 않고 기록하며, 매수 직전에는 주문 가능 금액·시세·한도를 다시 검사한다.
+부분 매도 체결 뒤 매수 여부는 전략팀 합의 전이므로 첫 미완전 체결에서 후속 주문을 중단한다.
+이전 미완료 주문의 조회·자동 복원, KIS 휴장일 대조, systemd 실제 설치와 장중 감시는 3주차에 연결한다.
+
+로컬 확인용 명령 (PowerShell):
+
+```powershell
+.\.venv\Scripts\python.exe jobs/rebalance.py --mode plan --settings tests/fixtures/week2_operations.yaml --input tests/fixtures/week2_operations.json --db data/week2-demo.sqlite3
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+JSON·YAML의 값은 가상 데이터와 테스트 한도이다. 팀의 실제 전략·계좌·체결 정책을 뜻하지 않는다.
+주문·체결·취소 순서는 테스트 대역으로만 확인하며 실제 KIS 키를 사용하거나 알림을 보내지 않는다.
+
+- 로컬 검증: Python 3.12.4, pytest **135개 통과**. `data/week2-demo.sqlite3`: 실행 성공, 목표 2건, 계획 2건, 주문 요청·체결 0건.

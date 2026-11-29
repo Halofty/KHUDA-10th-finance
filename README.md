@@ -97,7 +97,7 @@ cp .env.example .env       # 키·계좌·Slack 주소 입력
 uv run pytest              # 테스트
 uv run python jobs/fetch_prices.py 005930 --start 2026-11-19 --end 2026-11-20  # 시세 수집
 uv run python jobs/backtest.py --strategy momentum            # 전략 검증
-uv run --env-file .env python jobs/rebalance.py --env paper   # .env를 읽어 실행
+uv run python jobs/rebalance.py --mode plan --settings tests/fixtures/week2_operations.yaml --input tests/fixtures/week2_operations.json --db data/week2-demo.sqlite3  # 로컬 계획 검증
 ```
 
 ## 1주차 운영 기능 확인
@@ -119,7 +119,25 @@ uv run pytest -q tests/test_market_day.py tests/test_store.py
 
 DB 사용법과 스키마 결정 사항은 `docs/progress.md`의 26.11.20. 기록을 참고한다.
 
+## 2주차 운영 기능 확인
+
+- `execution/risk_gate.py`: 주문별 사전 점검과 차단 사유 반환.
+- `store/db.py`: 실행, 목표 비중, 계획, 요청·응답, 체결, 잔고, 대조 기록 함수.
+- `reporting/notifier.py`: 설정한 이벤트의 알림, 비밀값 가리기, Slack 또는 화면 출력.
+- `jobs/rebalance.py`: 실행 잠금, 사전 점검, 매도 후 매수 재계산, DB 기록과 대조의 순서.
+
+위 로컬 계획 검증 명령은 테스트용 JSON과 YAML을 사용하며 증권사에 접속하거나 주문하지 않는다.
+`data/week2-demo.sqlite3`의 `runs`, `order_plans`, `targets`에서 계획과 차단 사유를 확인할 수 있고,
+`orders`에는 실제 요청 기록이 생성되지 않는다. 전체 검증은 다음과 같다.
+
+```bash
+uv run pytest -q
+```
+
+운용 흐름에 연결할 팀 모듈의 인터페이스와 미확정 설정은 `docs/progress.md`의 26.11.28. 기록을 참고한다.
+실제 KIS 계좌·전략·주문 계획·체결 모듈 연결이 끝나기 전에는 `--input`을 지정한 로컬 계획 검증만 가능하다.
+
 ## 아직 구현하지 않은 것
 
-전략·주문 모듈, 운용 설정 값, KIS 인증·휴장일 대조,
-ExecCondition 시간대 판단·건너뜀 기록, 리밸런싱·알림·서버 배포는 후속 구현 대상이다.
+전략·주문 계획·KIS 주문 및 체결 확인·잔고 대조 모듈과의 실제 연결, 운용 한도·체결 정책 합의,
+KIS 휴장일 대조·ExecCondition의 건너뜀 기록, 재시작 복원, 실제 알림 수신 확인과 서버 배포는 후속 구현 대상이다.

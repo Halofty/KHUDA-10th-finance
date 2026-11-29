@@ -1,0 +1,16 @@
+# 로컬 테스트에서만 쓰는 가상 설정이다. 실제 운용 한도·전략·체결 정책이 아니다.
+max_order_krw: 100000
+max_daily_orders: 5
+order_window: "09:15~15:10"
+strategy:
+  name: week2-demo
+  version: week2-demo
+execution:
+  order_type: limit
+  fill_wait_sec: 30
+  on_unfilled: cancel
+  max_retries: 0
+  recheck_before_retry: true
+notify:
+  channel: stdout
+  "on": [plan, order, fill, error, mismatch, skip]
