@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from khuda_quant.kis.kis_broker import parse_order, parse_orders, parse_positions
+from khuda_quant.kis.kis_broker import parse_order, parse_orders, parse_positions, parse_quote
 
 
 def test_positions_keep_leading_zero_and_drop_sold_out():
@@ -38,3 +38,25 @@ def test_partial_fill_then_cancel_rows():
 
 def test_no_orders_today():
     assert parse_orders(pd.DataFrame()) == []
+
+
+def _quote(prpr="35200", nav="35000.00", stop="N", stat="00"):
+    etf = pd.DataFrame([{"stck_prpr": prpr, "nav": nav, "stck_llam": "24500", "stck_mxpr": "45500"}])
+    stock = pd.DataFrame([{"temp_stop_yn": stop, "iscd_stat_cls_code": stat}])
+    return parse_quote("069500", etf, stock, "2026-12-07")
+
+
+def test_quote_shape_for_risk_gate():
+    q = _quote()
+    assert {k: q[k] for k in ("ticker", "date", "price", "lower_limit", "upper_limit", "halted")} == {
+        "ticker": "069500", "date": "2026-12-07", "price": 35200,
+        "lower_limit": 24500, "upper_limit": 45500, "halted": False}
+    assert abs(q["nav_gap"] - 200 / 35000) < 1e-12  # 0.57%: 전략팀 기준 0.5% 밖
+
+
+def test_quote_halted_by_temp_stop_or_status():
+    assert _quote(stop="Y")["halted"] and _quote(stat="58")["halted"]
+
+
+def test_quote_without_nav_has_no_gap():
+    assert _quote(nav="")["nav_gap"] is None

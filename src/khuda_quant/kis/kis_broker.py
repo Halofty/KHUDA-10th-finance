@@ -14,6 +14,9 @@
 #     KisUnknown이면 접수됐을 수 있음 → 호출자가 unknown으로 기록하고 find_orders로 확인 (재전송 금지)
 # - fills(order_no): 당일 주문 한 건의 상태 → {주문·체결·잔량·취소 수량, 체결 금액}. 아직 안 보이면 None
 # - find_orders(ticker, side): 당일 그 종목·매매구분의 주문 전부 (unknown 주문 찾기용)
+# - quote(ticker): 주문 직전 시세 → {ticker, date, price, nav, nav_gap, lower_limit, upper_limit, halted}
+#     ETF/ETN 현재가(etf_inquire_price)로 현재가·NAV(장중이면 iNAV)·상하한가, 주식 현재가(inquire_price)로 거래정지
+#     nav_gap = 현재가 / NAV - 1. ±0.5% 넘으면 주문 안 함(전략팀 8-3)은 risk_gate가 판단
 # - revise(order_no, org_no, order_type): 잔량 전부를 최유리지정가로 정정 (= 취소 후 재주문) → 정정 주문의 {order_no, org_no}
 # - cancel(order_no, org_no): 잔량 전부 취소 → 취소 주문의 {order_no, org_no}
 #     이미 다 체결됐으면 KIS가 거절(KisError) → 호출자가 fills로 다시 확인
@@ -28,6 +31,7 @@ import pandas as pd
 
 from khuda_quant.kis import client
 
+HALTED_STATUS = "58"  # 주식 현재가 iscd_stat_cls_code 58: 거래정지 (KIS 문서 기준, 모의에서 확인 전)
 ORD_DVSN = {"best_limit": "03", "market": "01"}
 SIDE_CODE = {"sell": "01", "buy": "02"}  # 체결 조회의 매도매수구분
 SIDE_NAME = {code: side for side, code in SIDE_CODE.items()}
@@ -35,6 +39,17 @@ SIDE_NAME = {code: side for side, code in SIDE_CODE.items()}
 
 def today() -> str:
     return datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y%m%d")
+
+
+def parse_quote(ticker: str, etf: pd.DataFrame, stock: pd.DataFrame, day: str) -> dict:
+    e, s = etf.iloc[0], stock.iloc[0]
+    price, nav = _num(e["stck_prpr"]), float(e["nav"] or 0)
+    return {
+        "ticker": ticker, "date": day, "price": price, "nav": nav,
+        "nav_gap": price / nav - 1 if nav else None,  # NAV가 없으면 판단 불가 → None
+        "lower_limit": _num(e["stck_llam"]), "upper_limit": _num(e["stck_mxpr"]),
+        "halted": s["temp_stop_yn"] == "Y" or s["iscd_stat_cls_code"] == HALTED_STATUS,
+    }
 
 
 def parse_positions(holdings: pd.DataFrame) -> dict[str, int]:
@@ -73,13 +88,17 @@ class KisBroker:
         self.trenv = client.connect(env)
         # vendor (connect가 sys.path에 넣음)
         from inquire_balance import inquire_balance
+        from etf_inquire_price import inquire_price as etf_inquire_price
         from inquire_daily_ccld import inquire_daily_ccld
+        from inquire_price import inquire_price
         from inquire_psbl_order import inquire_psbl_order
         from order_cash import order_cash
         from order_rvsecncl import order_rvsecncl
 
         self._inquire_balance = inquire_balance
         self._inquire_daily_ccld = inquire_daily_ccld
+        self._etf_inquire_price = etf_inquire_price
+        self._inquire_price = inquire_price
         self._inquire_psbl_order = inquire_psbl_order
         self._order_cash = order_cash
         self._order_rvsecncl = order_rvsecncl
@@ -103,6 +122,11 @@ class KisBroker:
             pdno=ticker, ord_unpr="0", ord_dvsn="01", cma_evlu_amt_icld_yn="N", ovrs_icld_yn="N",
         )
         return int(result.loc[0, "nrcvb_buy_amt"])
+
+    def quote(self, ticker: str) -> dict:
+        stock = client.call(self._inquire_price, env_dv=self.env, fid_cond_mrkt_div_code="J", fid_input_iscd=ticker)
+        etf = client.call(self._etf_inquire_price, fid_cond_mrkt_div_code="J", fid_input_iscd=ticker)  # J: KRX
+        return parse_quote(ticker, etf, stock, datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat())
 
     def place(self, ticker: str, side: str, qty: int, order_type: str = "best_limit") -> dict:
         if qty <= 0:
@@ -147,6 +171,7 @@ class KisBroker:
 
 def demo_round_trip(broker: KisBroker, ticker: str, order_type: str) -> None:
     # 1주 매수 → 체결 조회 → 잔량 정정 → 정정 주문 조회 → 잔량 취소 → 잔고. 응답 필드 확인용이라 원본도 출력
+    print("시세:", broker.quote(ticker))
     print("주문 전 보유:", broker.positions())
     order = broker.place(ticker, "buy", 1, order_type)
     print("주문:", order)
@@ -177,6 +202,7 @@ if __name__ == "__main__":
         sys.exit()
     print("보유:", broker.positions())
     print("매수 가능 금액(005930 기준):", broker.cash_available("005930"))
+    print("시세(069500):", broker.quote("069500"))
     # 호출 간격 확인: 잔고 조회 5번을 연달아 —> 초당 호출 초과가 나면 경고 로그
     start = time.monotonic()
     for _ in range(5):
