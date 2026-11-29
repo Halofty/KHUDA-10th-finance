@@ -2,6 +2,8 @@
 # - 정책(전략팀 답, docs/strategy-requirements.md 8-3·8-4): 최유리지정가, fill_wait_sec(3분) 기다린 뒤
 #   잔량이 있으면 최유리지정가로 정정(= 취소 후 재주문, 새 주문번호), max_retries번까지. 그래도 남으면 취소하고 현금 보유
 #   정정을 쓰는 이유: store는 계획 하나에 new 주문을 한 번만 허용하고, 다시 낸 주문은 revise로 기록한다
+# - 정정 직전마다 broker.quote로 다시 확인: 거래정지이거나 iNAV 괴리가 ±max_nav_gap(0.5%) 밖이거나 조회 실패면
+#   정정하지 않고 취소 (2026-11-30 결정: 재주문마다 확인. 매도에도 적용할지는 미정이라 임시로 매도·매수 모두)
 # - deadline(15:10)이 지나면 더 정정하지 않고 취소한다. 15:20 종가 동시호가에 걸리지 않게
 # - on_unfilled: reprice(정정, 기본) | cancel(정정 없이 바로 취소) | keep(잔량 그대로 두고 끝)
 #
@@ -13,7 +15,7 @@
 #   응답이 없으면(KisUnknown) unknown으로 남기고 멈춘다 (재전송 금지, 복원은 3주차)
 # - 반환: {complete, fills(new 주문의 체결, rebalance가 다시 기록해도 같은 값), filled_qty, filled_amt(정정 주문 포함 전체)}
 #   complete = 마지막 주문의 잔량이 0 (전량 체결 또는 취소 확정)
-# - ponytail: 정정 전 iNAV 괴리·잔고 재확인(recheck_before_retry)은 아직 안 함. iNAV 조회(B)가 생기면 정정 직전에 넣는다
+# - ponytail: 정정 전 잔고 재확인(recheck_before_retry)은 안 함. 잔량만 정정하므로 수량이 늘지 않는다
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -24,6 +26,7 @@ from khuda_quant.store import db
 KST = ZoneInfo("Asia/Seoul")
 POLL_SEC = 10
 CANCEL_CONFIRM_POLLS = 6  # 취소 뒤 잔량 0을 확인할 때까지 조회 횟수
+MAX_NAV_GAP = 0.005  # 전략팀 8-3: 현재가가 iNAV ±0.5% 밖이면 주문 안 함
 
 
 def _recorded(connection, order_id) -> tuple[int, float]:
@@ -43,6 +46,16 @@ def _save_new_fills(connection, order_id, order_no, status, now) -> None:
             "fill_seq": str(status["filled_qty"]), "quantity": new_qty,
             "price": new_amt / new_qty, "filled_at": now.isoformat(),
         })
+
+
+def _quote_ok(broker, ticker, policy) -> bool:
+    # 정정(재주문) 직전 확인: 거래정지 아님 + 현재가가 iNAV ±max_nav_gap 안. 조회 실패도 정정하지 않음 → 취소
+    try:
+        quote = broker.quote(ticker)
+    except KisError:
+        return False
+    gap = quote["nav_gap"]
+    return quote["halted"] is False and gap is not None and abs(gap) <= policy.get("max_nav_gap", MAX_NAV_GAP)
 
 
 def _request(connection, broker, plan_id, kind, current, now, order_type):
@@ -103,7 +116,8 @@ def track(broker, connection, plan_id, order_id, order_no, policy, deadline: dat
         if on_unfilled == "keep":
             return report(False)
 
-        if on_unfilled == "reprice" and retries < policy["max_retries"] and clock() < deadline:
+        if (on_unfilled == "reprice" and retries < policy["max_retries"] and clock() < deadline
+                and _quote_ok(broker, status["ticker"], policy)):
             reply = _request(connection, broker, plan_id, "revise", current, clock(), policy.get("order_type", "best_limit"))
             if reply == "unknown":
                 return report(False)

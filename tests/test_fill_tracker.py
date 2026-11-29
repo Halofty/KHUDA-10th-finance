@@ -1,4 +1,4 @@
-"""fill_tracker: 3분 대기 → 정정(최대 n회) → 취소, 마감 시각, 응답 없음을 가짜 broker와 실제 SQLite로 검증한다."""
+"""fill_tracker: 3분 대기 → 정정(최대 n회, 직전 iNAV 괴리 확인) → 취소, 마감 시각, 응답 없음을 가짜 broker와 실제 SQLite로 검증한다."""
 
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from khuda_quant.execution.fill_tracker import track
-from khuda_quant.kis.client import KisUnknown
+from khuda_quant.kis.client import KisError, KisUnknown
 from khuda_quant.store import db
 
 START = datetime(2026, 12, 7, 15, 0, tzinfo=ZoneInfo("Asia/Seoul"))
@@ -18,15 +18,15 @@ PRICE = 10_000
 
 class FakeBroker:
     # fills를 부를 때마다 script의 누적 체결 수량을 하나씩 진행한다 (마지막 값 유지)
-    def __init__(self, script, unknown=()):
-        self.script, self.unknown, self.calls = script, set(unknown), []
+    def __init__(self, script, unknown=(), nav_gap=0.001):
+        self.script, self.unknown, self.calls, self.nav_gap = script, set(unknown), [], nav_gap
         self.orders = {"N1": {"qty": 10, "filled": 0, "closed": 0}}
 
     def fills(self, order_no):
         o = self.orders[order_no]
         steps = self.script.get(order_no, [0])
         o["filled"] = max(o["filled"], min(steps.pop(0) if len(steps) > 1 else steps[0], o["qty"] - o["closed"]))
-        return {"order_no": order_no, "org_no": "91252", "filled_qty": o["filled"], "filled_amt": o["filled"] * PRICE,
+        return {"order_no": order_no, "org_no": "91252", "ticker": "069500", "filled_qty": o["filled"], "filled_amt": o["filled"] * PRICE,
                 "remaining_qty": o["qty"] - o["filled"] - o["closed"], "cancelled_qty": o["closed"]}
 
     def _close(self, op, order_no, new_no):
@@ -39,6 +39,12 @@ class FakeBroker:
         if op == "revise":
             self.orders[new_no] = {"qty": left, "filled": 0, "closed": 0}
         return {"order_no": new_no, "org_no": "91252"}
+
+    def quote(self, ticker):
+        self.calls.append("quote")
+        if self.nav_gap == "error":
+            raise KisError("조회 실패")
+        return {"ticker": ticker, "halted": False, "nav_gap": self.nav_gap}
 
     def revise(self, order_no, org_no, order_type):
         return self._close("revise", order_no, f"R{self.calls.count('revise') + 1}")
@@ -115,3 +121,19 @@ def test_cancel_policy_skips_revise(setup):
     report, kinds, _ = run(setup, FakeBroker({"N1": [3]}), {**POLICY, "on_unfilled": "cancel"})
     assert report["complete"] and report["filled_qty"] == 3
     assert kinds == [("new", "accepted"), ("cancel", "accepted")]
+
+
+@pytest.mark.parametrize("nav_gap", [0.006, -0.006, None, "error"])
+def test_bad_quote_before_revise_cancels_instead(setup, nav_gap):
+    # 괴리 ±0.5% 밖, NAV 없음, 조회 실패 → 정정하지 않고 잔량 취소
+    broker = FakeBroker({"N1": [4]}, nav_gap=nav_gap)
+    report, kinds, _ = run(setup, broker)
+    assert report["complete"] and report["filled_qty"] == 4
+    assert kinds == [("new", "accepted"), ("cancel", "accepted")]
+    assert broker.calls == ["quote", "cancel"]
+
+
+def test_quote_checked_before_every_revise(setup):
+    broker = FakeBroker({})
+    run(setup, broker)
+    assert broker.calls == ["quote", "revise"] * 3 + ["cancel"]  # 마감 뒤엔 시세 확인 없이 취소
