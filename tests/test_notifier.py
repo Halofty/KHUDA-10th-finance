@@ -1,0 +1,87 @@
+"""알림을 실제 Slack에 보내지 않고 출력·마스킹·전송 분기를 검증한다."""
+
+from types import SimpleNamespace
+
+import pytest
+import requests
+import yaml
+
+from khuda_quant.reporting.notifier import Notifier, redact
+
+
+def test_missing_webhook_falls_back_to_output():
+    messages = []
+    notifier = Notifier({"channel": "slack"}, environ={}, output=messages.append)
+    assert notifier.send("skip", "휴장일")
+    assert messages == ["[skip] 휴장일"]
+
+
+def test_only_selected_events_are_sent_even_for_unquoted_yaml_on():
+    # 실제 settings.yaml에서 on을 따옴표 없이 적는 경우도 확인한다.
+    messages = []
+    config = yaml.safe_load("channel: stdout\non: [error]")
+    notifier = Notifier(config, environ={}, output=messages.append)
+    assert not notifier.send("fill", "체결")
+    assert notifier.send("error", "실패")
+    assert messages == ["[error] 실패"]
+
+
+def test_redacts_credentials_but_keeps_ticker():
+    secrets = {"KIS_PAPER_APP_KEY": "SYNTHETIC-KEY", "KIS_PAPER_APP_SECRET": "SYNTHETIC-SECRET",
+               "KIS_PAPER_ACCT_STOCK": "51234567", "KRX_PW": "SYNTHETIC-PASSWORD"}
+    message = ('000001 계좌 51234567-01 SYNTHETIC-KEY SYNTHETIC-SECRET SYNTHETIC-PASSWORD '
+               'Authorization: Bearer dynamically-issued-value appkey="test-key-new" 87654321-01')
+    masked = redact(message, secrets)
+    assert "000001" in masked
+    for sensitive in [*secrets.values(), "dynamically-issued-value", "test-key-new", "87654321"]:
+        assert sensitive not in masked
+
+
+def test_mock_webhook_receives_only_redacted_message():
+    url = "https://hooks.slack.com/services/TEST/EXAMPLE/SYNTHETIC"
+    calls, output = [], []
+
+    def post(address, **kwargs):
+        calls.append((address, kwargs))
+        return SimpleNamespace(status_code=200)
+
+    notifier = Notifier({"channel": "slack", "on": ["order"]},
+                        environ={"SLACK_WEBHOOK_URL": url, "KIS_APP_KEY": "SYNTHETIC-KEY"},
+                        post=post, output=output.append)
+    assert notifier.send("order", f"SYNTHETIC-KEY {url} 51234567")
+    address, kwargs = calls[0]
+    assert address == url
+    assert kwargs["timeout"] == 5 and kwargs["allow_redirects"] is False
+    assert not any(value in kwargs["json"]["text"] for value in (url, "SYNTHETIC-KEY", "51234567"))
+    assert output == []
+
+
+def test_network_error_never_prints_exception_or_webhook_and_does_not_retry():
+    url = "https://hooks.slack.com/services/TEST/ERROR/SYNTHETIC"
+    attempts, messages = [], []
+
+    def fail(address, **kwargs):
+        attempts.append(address)
+        raise requests.Timeout(f"private address={url}")
+
+    notifier = Notifier({"channel": "slack"}, environ={"SLACK_WEBHOOK_URL": url},
+                        post=fail, output=messages.append)
+    assert not notifier.send("error", "오류 확인")
+    assert attempts == [url]
+    assert len(messages) == 1 and url not in messages[0]
+
+
+def test_unexpected_webhook_domain_is_not_called():
+    attempts, messages = [], []
+    notifier = Notifier({"channel": "slack"}, environ={"SLACK_WEBHOOK_URL": "https://example.invalid/webhook"},
+                        post=lambda *a, **kw: attempts.append(a), output=messages.append)
+    assert not notifier.send("error", "오류")
+    assert not attempts and len(messages) == 1
+
+
+def test_mapping_is_not_serialized_into_notifications():
+    messages = []
+    notifier = Notifier(environ={}, output=messages.append)
+    with pytest.raises(TypeError):
+        notifier.send("error", {"settings": "secret"})
+    assert messages == []
