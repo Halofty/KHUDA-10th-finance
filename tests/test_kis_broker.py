@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from khuda_quant.kis.kis_broker import parse_positions
+from khuda_quant.kis.kis_broker import parse_order, parse_orders, parse_positions, parse_quote
 
 
 def test_positions_keep_leading_zero_and_drop_sold_out():
@@ -13,3 +13,50 @@ def test_positions_keep_leading_zero_and_drop_sold_out():
 
 def test_empty_account_has_no_positions():
     assert parse_positions(pd.DataFrame()) == {}
+
+
+def test_order_response_keys_are_uppercase():
+    output = pd.DataFrame([{"KRX_FWDG_ORD_ORGNO": "91252", "ODNO": "0000117057", "ORD_TMD": "150012"}])
+    assert parse_order(output) == {"order_no": "0000117057", "org_no": "91252"}
+
+
+def test_partial_fill_then_cancel_rows():
+    # 10주 중 4주 체결, 잔량 6주 취소: 원주문 행과 취소 주문 행이 따로 나온다
+    rows = pd.DataFrame([
+        {"odno": "0000117057", "ord_gno_brno": "91252", "orgn_odno": "", "pdno": "069500", "sll_buy_dvsn_cd": "02",
+         "ord_qty": "10", "tot_ccld_qty": "4", "tot_ccld_amt": "140000.00", "rmn_qty": "0", "cnc_cfrm_qty": "6"},
+        {"odno": "0000117060", "ord_gno_brno": "91252", "orgn_odno": "0000117057", "pdno": "069500",
+         "sll_buy_dvsn_cd": "02", "ord_qty": "6", "tot_ccld_qty": "0", "tot_ccld_amt": "0", "rmn_qty": "0",
+         "cnc_cfrm_qty": "6"},
+    ])
+    original, cancel = parse_orders(rows)
+    assert original == {"order_no": "0000117057", "org_no": "91252", "orig_order_no": "", "ticker": "069500",
+                        "side": "buy", "qty": 10, "filled_qty": 4, "filled_amt": 140000,
+                        "remaining_qty": 0, "cancelled_qty": 6}
+    assert cancel["orig_order_no"] == "0000117057"
+
+
+def test_no_orders_today():
+    assert parse_orders(pd.DataFrame()) == []
+
+
+def _quote(prpr="35200", nav="35000.00", stop="N", stat="00"):
+    etf = pd.DataFrame([{"stck_prpr": prpr, "nav": nav, "stck_llam": "24500", "stck_mxpr": "45500"}])
+    stock = pd.DataFrame([{"temp_stop_yn": stop, "iscd_stat_cls_code": stat}])
+    return parse_quote("069500", etf, stock, "2026-12-07")
+
+
+def test_quote_shape_for_risk_gate():
+    q = _quote()
+    assert {k: q[k] for k in ("ticker", "date", "price", "lower_limit", "upper_limit", "halted")} == {
+        "ticker": "069500", "date": "2026-12-07", "price": 35200,
+        "lower_limit": 24500, "upper_limit": 45500, "halted": False}
+    assert abs(q["nav_gap"] - 200 / 35000) < 1e-12  # 0.57%: 전략팀 기준 0.5% 밖
+
+
+def test_quote_halted_by_temp_stop_or_status():
+    assert _quote(stop="Y")["halted"] and _quote(stat="58")["halted"]
+
+
+def test_quote_without_nav_has_no_gap():
+    assert _quote(nav="")["nav_gap"] is None
