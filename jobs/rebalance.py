@@ -10,3 +10,482 @@
 #   ⑤ 주문 가능 금액 재조회(inquire_psbl_order) → ⑥ 매수 재계산 → 사전 점검 → 매수 주문 → 체결 확인
 #   → 미체결 처리 → 사후 대조(reconcile) → SQLite 기록 → 알림
 # - 처음 시작할 때(보유 0)도 같은 흐름으로 목표 비중만큼 매수한다
+# 2주차: 실행 순서·잠금·기록·사전 점검을 연결한다. 미완성 팀 모듈은 아래 Services
+# 인터페이스를 통해 연결한다. --input은 예시/검증용 계획이며 계좌에 접속하지 않는다.
+
+import argparse
+from collections import Counter
+from collections.abc import Mapping
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, time
+import errno
+import json
+import os
+from pathlib import Path
+from typing import Protocol
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import yaml
+
+from khuda_quant.execution.risk_gate import check_order, estimated_amount, integer, money, valid_ticker
+from khuda_quant.market_day import is_trading_day
+from khuda_quant.reporting.notifier import Notifier
+from khuda_quant.store import db
+
+
+ROOT = Path(__file__).resolve().parents[1]
+KST = ZoneInfo("Asia/Seoul")
+KIS_ENV = {"paper": "demo", "live": "real"}
+
+
+class Services(Protocol):
+    """다른 담당의 데이터·전략·주문·대조 모듈을 연결할 함수 약속 (docs 참고)."""
+
+    broker_env: str  # KIS 내부 구분: demo(모의), real(실전)
+
+    def refresh_prices(self, execution_date, settings): ...
+    def target_weights(self, market, execution_date, settings): ...
+    def account(self, tickers): ...
+    def order_plans(self, targets, market, account, settings, *, side=None): ...
+    def quote(self, ticker): ...
+    def place(self, plan): ...
+    def track(self, connection, plan_id, order_id, order_no, plan, policy): ...
+    def reconcile(self, before, after, fills): ...
+
+
+@dataclass(frozen=True)
+class RunResult:
+    run_id: str
+    status: str
+    reason: str | None = None
+
+
+class StopRun(RuntimeError):
+    def __init__(self, reason, status="skipped"):
+        super().__init__(reason)
+        self.status, self.reason = status, reason
+
+
+def kst_now() -> datetime:
+    return datetime.now(KST)
+
+
+def _local_now(clock):
+    value = clock()
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("시간대가 있는 시각을 사용하세요")
+    return value.astimezone(KST)
+
+
+@contextmanager
+def execution_lock(path):
+    """Linux flock, Windows 파일 잠금으로 두 번째 실행을 기다리지 않고 거부한다."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            lock = lambda: msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            unlock = lambda: msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            lock = lambda: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            unlock = lambda: fcntl.flock(handle, fcntl.LOCK_UN)
+        try:
+            lock()
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            handle.seek(0)
+            unlock()  # 파일은 남겨 두고 OS 잠금만 해제한다. 종료 시에도 OS가 잠금을 풀어 준다.
+
+
+def _rows(table):
+    # 전략·데이터 담당의 pandas 표와 로컬 JSON의 행 목록을 같은 형태로 받는다.
+    if hasattr(table, "to_dict"):
+        table = table.to_dict("records")
+    if not isinstance(table, (list, tuple)) or any(not isinstance(row, Mapping) for row in table):
+        raise ValueError("행 목록 또는 DataFrame이 필요합니다")
+    return [dict(row) for row in table]
+
+
+def _day(value):
+    if isinstance(value, datetime):
+        value = value.date()
+    if type(value) is date:
+        return value
+    if not isinstance(value, str):
+        raise ValueError("날짜 누락")
+    result = date.fromisoformat(value)
+    if value != result.isoformat():
+        raise ValueError("YYYY-MM-DD 날짜가 필요합니다")
+    return result
+
+
+def _targets(table, execution_date, settings):
+    rows = _rows(table)
+    try:
+        for row in rows:
+            row.update(as_of=_day(row["as_of"]), execution_date=_day(row["execution_date"]))
+            row["target_weight"] = money(row["target_weight"])
+            if (not valid_ticker(row["ticker"]) or row["execution_date"] != execution_date
+                    or row["as_of"] >= execution_date or not 0 <= row["target_weight"] <= 1
+                    or not isinstance(row["strategy_version"], str) or not row["strategy_version"].strip()):
+                raise ValueError
+        if (not rows or len({r["ticker"] for r in rows}) != len(rows)
+                or sum(r["target_weight"] for r in rows) > 1
+                or len({r["as_of"] for r in rows}) != 1
+                or len({r["strategy_version"] for r in rows}) != 1):
+            raise ValueError
+        version = (settings.get("strategy") or {}).get("version")
+        if version is not None and any(r["strategy_version"] != version for r in rows):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise StopRun("TARGETS_INVALID") from None
+    for row in rows:
+        row["target_weight"] = float(row["target_weight"])  # 데이터 담당의 pandas 계산과 연결하기 위한 숫자 타입
+    return rows
+
+
+def _plans(table):
+    # DB에 담을 수 없는 수량·가격은 먼저 거부하고, 중복 종목은 사전 점검에 전달한다.
+    unique, counts = {}, Counter()
+    for row in _rows(table):
+        ticker, side, quantity = row.get("ticker"), row.get("side"), row.get("quantity")
+        if not valid_ticker(ticker) or side not in ("buy", "sell") or not integer(quantity):
+            raise StopRun("INVALID_ORDER_PLAN")
+        limit = row.get("limit_price")
+        if limit is not None:
+            try:
+                if money(limit) <= 0:
+                    raise ValueError
+                limit = float(money(limit))
+            except ValueError:
+                raise StopRun("INVALID_ORDER_PLAN") from None
+        counts[ticker] += 1
+        unique.setdefault((ticker, side), {"ticker": ticker, "side": side, "quantity": int(quantity), "limit_price": limit})
+    return list(unique.values()), {ticker for ticker, count in counts.items() if count > 1}
+
+
+def _account(raw):
+    if not isinstance(raw, Mapping):
+        raise ValueError("잔고 형식 누락")
+    positions, sellable = raw["positions"], raw.get("sellable", {})
+    cash, values = money(raw["cash_available"]), raw["market_values"]
+    if (not all(isinstance(item, Mapping) for item in (positions, sellable, values)) or cash < 0
+            or any(not valid_ticker(ticker) or not integer(qty) for ticker, qty in positions.items())
+            or any(not integer(qty) or qty > positions.get(ticker, 0) for ticker, qty in sellable.items())
+            or any(ticker not in values or money(values[ticker]) < 0 for ticker in positions)):
+        raise ValueError("잘못된 잔고 정보")
+    return {"positions": dict(positions), "sellable": dict(sellable), "cash_available": cash,
+            "market_values": {ticker: money(values[ticker]) for ticker in positions}}
+
+
+def _check_window(settings, now, execution_date):
+    # plan은 기록용으로 장외에서도 가능하지만, trade는 거래일과 설정된 시간에만 진행한다.
+    try:
+        start, end = (time.fromisoformat(value.strip()) for value in settings["order_window"].split("~"))
+        if start.tzinfo or end.tzinfo or start >= end:
+            raise ValueError
+    except (KeyError, AttributeError, TypeError, ValueError):
+        raise StopRun("ORDER_WINDOW_UNSET") from None
+    if now.date() != execution_date or not is_trading_day(now.date()) or not start <= now.time() <= end:
+        raise StopRun("OUTSIDE_ORDER_WINDOW")
+
+
+def _check_policy(settings):
+    # 운용 전략과 체결 정책은 팀이 확정해 명시한 값만 사용한다.
+    strategy, policy = settings.get("strategy"), settings.get("execution")
+    if (not isinstance(strategy, Mapping) or not strategy.get("name")
+            or not isinstance(policy, Mapping) or policy.get("order_type") not in ("limit", "market")
+            or not integer(policy.get("fill_wait_sec"), 1)
+            or policy.get("on_unfilled") not in ("cancel", "reprice", "keep")
+            or not integer(policy.get("max_retries")) or type(policy.get("recheck_before_retry")) is not bool):
+        raise StopRun("STRATEGY_OR_EXECUTION_UNSET")
+
+
+class _Run:
+    """한 실행에서 공통으로 쓰는 DB 연결·설정·조회 결과를 유지한다."""
+
+    def __init__(self, connection, run_id, day, settings, services, notifier, stop_path, clock):
+        self.connection, self.run_id, self.day = connection, run_id, day
+        self.settings, self.services, self.notifier, self.stop_path, self.clock = settings, services, notifier, stop_path, clock
+
+    def now(self):
+        return _local_now(self.clock)
+
+    def account(self, *, snapshot=False):
+        account = _account(self.services.account(tuple(row["ticker"] for row in self.targets)))
+        if snapshot:
+            with db.transaction(self.connection):
+                db.save_snapshot(self.connection, self.run_id, self.now(), account)
+        return account
+
+    def save_plans(self, plans):
+        for plan in plans:
+            plan["plan_id"] = db.save_plan(self.connection, self.run_id, plan)
+
+    def gate(self, plans, account, duplicates=(), *, fresh=False, provisional_buys=False):
+        # 일일 한도에는 이미 전송한 요청과 이 묶음에서 통과한 계획을 모두 반영한다.
+        count, seen = db.daily_order_usage(self.connection, self.day)
+        seen.update(duplicates)
+        cash = account["cash_available"]
+        buy_targets = {row["ticker"] for row in self.targets if row["target_weight"] > 0}
+        blocked = False
+        for plan in sorted(plans, key=lambda p: p["side"] != "sell"):
+            ticker = plan["ticker"]
+            if plan["quantity"] == 0:
+                reasons = ["DUPLICATE_TICKER"] if ticker in duplicates else []
+            else:
+                quote = self.services.quote(ticker) if fresh else self.market["quotes"].get(ticker)
+                reasons = check_order(
+                    plan, quote=quote, execution_date=self.day, settings=self.settings, stop_path=self.stop_path,
+                    data_problems=self.market.get("data_problems"), daily_count=count, seen_tickers=seen,
+                    cash_available=cash, sellable_quantity=account["sellable"].get(ticker),
+                )
+                if plan["side"] == "buy" and ticker not in buy_targets:
+                    reasons.append("NO_BUY_TARGET")
+                # 매도 전의 매수 계획은 현금 부족만 잠정 보류한다. 나머지 사유는 매도 전에 검사한다.
+                # 실제 매수 직전에는 이 옵션을 쓰지 않고 재조회한 금액으로 다시 점검한다.
+                if provisional_buys and plan["side"] == "buy":
+                    reasons = [reason for reason in reasons if reason != "INSUFFICIENT_CASH"]
+                if not reasons:
+                    count += 1
+                    seen.add(ticker)
+                    if plan["side"] == "buy" and not provisional_buys:
+                        cash -= estimated_amount(plan, quote)
+            with db.transaction(self.connection):
+                db.set_gate_result(self.connection, plan["plan_id"], reasons, no_order=plan["quantity"] == 0)
+            blocked |= bool(reasons)
+        return blocked
+
+    def submit(self, plan):
+        if plan["quantity"] == 0:
+            return
+        # 실제 요청 바로 전에 시간·잔고·현재가·누적 주문 건수·STOP을 다시 확인한다.
+        _check_window(self.settings, self.now(), self.day)
+        if self.gate([plan], self.account(), fresh=True):
+            raise StopRun("ORDER_GATE_BLOCKED", "failed")
+        _check_window(self.settings, self.now(), self.day)
+        if os.path.lexists(self.stop_path):
+            with db.transaction(self.connection):
+                db.set_gate_result(self.connection, plan["plan_id"], ["STOP_FILE"])
+            raise StopRun("STOP_FILE", "failed")
+        # API 호출을 트랜잭션에 넣지 않는다. 응답이 없어도 requested 기록이 먼저 살아 있어야 한다.
+        with db.transaction(self.connection):
+            order_id = db.record_order_request(self.connection, plan["plan_id"], self.now())
+        try:
+            reply = self.services.place(dict(plan))
+            status, order_no = reply.get("status"), reply.get("order_no")
+            if status not in ("accepted", "rejected") or (
+                status == "accepted" and (not isinstance(order_no, str) or not order_no.strip())
+            ):
+                status, order_no = "unknown", None
+        except (Exception, KeyboardInterrupt):
+            status, order_no = "unknown", None
+        with db.transaction(self.connection):
+            db.record_order_response(self.connection, order_id, status, order_no=order_no,
+                                     responded_at=None if status == "unknown" else self.now())
+            if status == "rejected":
+                db.finish_plan(self.connection, plan["plan_id"])
+        if status != "accepted":
+            # 자동 재전송하지 않는다. 접수 불명확 주문 복원은 3주차 범위다.
+            raise StopRun("ORDER_UNKNOWN" if status == "unknown" else "ORDER_REJECTED", "failed")
+        self.notifier.send("order", f'{plan["ticker"]} {plan["side"]} 요청 접수')
+        report = self.services.track(self.connection, plan["plan_id"], order_id, order_no, dict(plan), self.settings["execution"])
+        if not isinstance(report, Mapping) or type(report.get("complete")) is not bool:
+            raise StopRun("FILL_REPORT_INVALID", "failed")
+        with db.transaction(self.connection):
+            for fill in _rows(report["fills"]):
+                db.record_fill(self.connection, order_id, order_no, fill)
+            quantity = self.connection.execute(
+                "SELECT coalesce(sum(quantity), 0) FROM fills WHERE order_id=?", (order_id,),
+            ).fetchone()[0]
+            if quantity > plan["quantity"]:
+                raise StopRun("FILL_QUANTITY_INVALID", "failed")
+            if report["complete"]:
+                db.finish_plan(self.connection, plan["plan_id"])
+        self.notifier.send("fill", f'{plan["ticker"]} 체결 {quantity}주 확인')
+        # 부분 체결 후 매수 여부는 아직 미확정이므로 완전한 체결이 아니면 이후 주문을 중단한다.
+        if not report["complete"] or quantity != plan["quantity"]:
+            raise StopRun("ORDER_NOT_FULLY_FILLED", "failed")
+
+    def reconcile(self, before):
+        after = self.account(snapshot=True)
+        differences = self.services.reconcile(before, after, db.fills_for_run(self.connection, self.run_id))
+        if not isinstance(differences, list):
+            raise StopRun("RECONCILIATION_INVALID", "failed")
+        with db.transaction(self.connection):
+            db.record_reconciliation(self.connection, self.run_id, self.now(), differences)
+        if differences:
+            self.notifier.send("mismatch", f"잔고 불일치 {len(differences)}건 확인 필요")
+            raise StopRun("BALANCE_MISMATCH", "failed")
+
+    def execute(self, mode):
+        if db.has_unresolved_orders(self.connection):
+            raise StopRun("UNRESOLVED_ORDERS")
+        if mode == "trade":
+            _check_window(self.settings, self.now(), self.day)
+            if os.path.lexists(self.stop_path):
+                raise StopRun("STOP_FILE")
+            _check_policy(self.settings)
+        self.market = self.services.refresh_prices(self.day, self.settings)
+        if not isinstance(self.market, Mapping) or not isinstance(self.market.get("quotes"), Mapping):
+            raise StopRun("MARKET_INPUT_INVALID")
+        self.targets = _targets(self.services.target_weights(self.market, self.day, self.settings), self.day, self.settings)
+        before = self.account(snapshot=True)
+        plans, duplicates = _plans(self.services.order_plans(self.targets, self.market, before, self.settings))
+        with db.transaction(self.connection):
+            db.save_targets(self.connection, self.run_id, self.targets)
+            self.save_plans(plans)
+        problems = self.market.get("data_problems")
+        invalid_data = not isinstance(problems, (list, tuple)) or bool(problems)
+        if mode == "plan" or duplicates or invalid_data:
+            blocked = self.gate(plans, before, duplicates)
+            self.notifier.send("plan", f"계획 {len(plans)}건 저장 (주문 전송 없음)")
+            if blocked or duplicates or invalid_data or os.path.lexists(self.stop_path):
+                raise StopRun("PLAN_GATE_BLOCKED")
+            return  # plan 모드에서는 place, track, reconcile을 호출하지 않는다.
+
+        # 매수 현금은 매도 후 재계산하되, 거래정지·중복·한도 등 현재 알 수 있는 문제는 먼저 차단한다.
+        if self.gate(plans, before, provisional_buys=True):
+            raise StopRun("PLAN_GATE_BLOCKED")
+        sells = [p for p in plans if p["side"] == "sell"]
+        try:
+            for plan in sells:
+                self.submit(plan)
+            # 매도가 끝난 실제 잔고·주문 가능 금액으로 매수 계획을 다시 받는다.
+            updated = self.account(snapshot=True)
+            buys, duplicates = _plans(self.services.order_plans(self.targets, self.market, updated, self.settings, side="buy"))
+            if any(plan["side"] != "buy" for plan in buys):
+                raise StopRun("BUY_PLAN_INVALID", "failed")
+            tickers = {p["ticker"] for p in buys}
+            # 새 계산에서 제외된 매수 계획은 수량 0으로 갱신하고 요청하지 않는다.
+            buys.extend({**p, "quantity": 0} for p in plans if p["side"] == "buy" and p["ticker"] not in tickers)
+            with db.transaction(self.connection):
+                self.save_plans(buys)
+            if self.gate(buys, updated, duplicates) or duplicates:
+                raise StopRun("BUY_GATE_BLOCKED", "failed")
+            for plan in buys:
+                self.submit(plan)
+        except StopRun:
+            # 취소까지 확정된 주문은 잔고를 대조한다. 미확정 요청은 3주차 복원 대상으로 남긴다.
+            if not db.has_unresolved_orders(self.connection):
+                self.reconcile(before)
+            raise
+        self.reconcile(before)
+
+
+def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="paper", mode="plan",
+                  confirm_live=False, execution_date=None, clock=kst_now, notifier=None) -> RunResult:
+    if env not in KIS_ENV or mode not in ("plan", "trade"):
+        raise ValueError("env 또는 mode가 잘못됐습니다")
+    if env == "live" and mode == "trade" and not confirm_live:
+        raise ValueError("실전 주문에는 --confirm-live가 필요합니다")
+    if not isinstance(settings, Mapping):
+        raise ValueError("운용 설정이 필요합니다")
+    notifier = Notifier(settings.get("notify")) if notifier is None else notifier
+    started = _local_now(clock)
+    day = started.date() if execution_date is None else _day(execution_date)
+    run_id = uuid4().hex
+    with execution_lock(lock_path) as acquired, closing(db.connect(db_path)) as connection:
+        db.start_run(connection, run_id, started)
+        status, reason = "ok", None
+        run = _Run(connection, run_id, day, settings, services, notifier, stop_path, clock)
+        try:
+            if not acquired:
+                raise StopRun("EXECUTION_LOCKED", "locked")
+            if not is_trading_day(day):
+                raise StopRun("NON_TRADING_DAY")
+            methods = ["refresh_prices", "target_weights", "account", "order_plans"]
+            if mode == "trade":
+                methods += ["quote", "place", "track", "reconcile"]
+                if getattr(services, "broker_env", None) != KIS_ENV[env]:
+                    raise StopRun("BROKER_ENV_MISMATCH", "failed")
+            if any(not callable(getattr(services, name, None)) for name in methods):
+                raise StopRun("INTEGRATION_INCOMPLETE", "failed")
+            run.execute(mode)
+        except StopRun as exc:
+            status, reason = exc.status, exc.reason
+        except KeyboardInterrupt:
+            status, reason = "failed", "INTERRUPTED"
+        except Exception as exc:
+            # 외부 예외의 원문은 키·계좌번호가 섞일 수 있어 DB와 알림에 복사하지 않는다.
+            status, reason = "failed", f"INTERNAL_ERROR:{type(exc).__name__}"
+        db.finish_run(connection, run_id, status, run.now(), reason)
+        if status != "ok":
+            notifier.send("error" if status == "failed" else "skip", reason)
+        return RunResult(run_id, status, reason)
+
+
+class OfflinePlan:
+    """검증용 JSON에서 이미 계산된 목표·주문 계획을 읽는 어댑터. 주문 기능은 없다."""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def refresh_prices(self, execution_date, settings):
+        return {"quotes": self.payload["quotes"], "data_problems": self.payload.get("data_problems")}
+
+    def target_weights(self, market, execution_date, settings):
+        return self.payload["targets"]
+
+    def account(self, tickers):
+        return self.payload["account"]
+
+    def order_plans(self, targets, market, account, settings, *, side=None):
+        return self.payload["plans"]
+
+
+def main(argv=None, *, services=None):
+    parser = argparse.ArgumentParser(description="리밸런싱 계획 및 운영 흐름")
+    parser.add_argument("--env", choices=KIS_ENV, default="paper")
+    parser.add_argument("--mode", choices=("plan", "trade"), default="plan")
+    parser.add_argument("--confirm-live", action="store_true")
+    parser.add_argument("--settings", type=Path, default=ROOT / "config" / "settings.yaml")
+    parser.add_argument("--input", type=Path, help="계좌 접속 없는 계획 검증용 JSON")
+    parser.add_argument("--db", type=Path, help="SQLite 저장 위치")
+    args = parser.parse_args(argv)
+    if args.env == "live" and args.mode == "trade" and not args.confirm_live:
+        parser.error("실전 주문에는 --confirm-live가 필요합니다")
+    if args.input and args.mode != "plan":
+        parser.error("--input은 plan 모드에서만 사용할 수 있습니다")
+    if args.input and services is not None:
+        parser.error("--input과 실제 서비스 연결을 함께 사용하지 않습니다")
+    if services is None and not args.input:
+        parser.error("전략·주문 계획·체결 담당 모듈 연결 전입니다. 로컬 검증은 --input을 지정하세요.")
+    try:
+        settings = yaml.safe_load(args.settings.read_text(encoding="utf-8")) or {}
+        if not isinstance(settings, Mapping):
+            raise ValueError
+        payload = json.loads(args.input.read_text(encoding="utf-8")) if args.input else None
+        day = _day(payload["execution_date"]) if args.input else None
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+        parser.error("설정 또는 계획 입력 파일을 읽을 수 없습니다")
+    if args.input:
+        services = OfflinePlan(payload)
+        # 로컬 입력 검증은 모의/실전 운영 DB와 별도 파일을 사용하고 알림도 화면에만 남긴다.
+        db_path = args.db or ROOT / "data" / "rebalance-offline.sqlite3"
+        if db_path.resolve() in {(ROOT / "data" / f"operations-{env}.sqlite3").resolve() for env in KIS_ENV}:
+            parser.error("검증용 입력은 실제 운용 DB에 기록할 수 없습니다")
+        notifier = Notifier(settings.get("notify"), environ={})
+    else:
+        db_path = args.db or ROOT / "data" / f"operations-{args.env}.sqlite3"
+        notifier = Notifier(settings.get("notify"))
+    result = run_rebalance(services, settings=settings, db_path=db_path, lock_path=ROOT / "data" / "rebalance.lock",
+                           stop_path=ROOT / "STOP", env=args.env, mode=args.mode, confirm_live=args.confirm_live,
+                           execution_date=day, notifier=notifier)
+    print(f"run_id={result.run_id} status={result.status} reason={result.reason or '-'}")
+    return 0 if result.status == "ok" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
