@@ -1,12 +1,14 @@
 """주문 기록의 중복 방지, 원자적 저장, 재접속과 백업 복원을 검증한다."""
 
 from contextlib import closing
+from datetime import date, datetime
 from pathlib import Path
 import shutil
 import sqlite3
 
 import pytest
 
+from khuda_quant.store import db
 from khuda_quant.store.db import backup, connect, transaction
 
 
@@ -260,3 +262,72 @@ def test_in_memory_database_can_also_be_backed_up(tmp_path):
         saved = backup(connection, tmp_path / "memory-backup.sqlite3")
     with closing(connect(saved)) as restored:
         assert restored.execute("SELECT count(*) FROM order_plans").fetchone()[0] == 1
+
+
+def test_rebalance_write_helpers_preserve_plan_id_and_precommit_request(connection):
+    timestamp = datetime.fromisoformat("2026-11-30T09:20:00+09:00")
+    db.start_run(connection, "run-helpers", timestamp)
+    plan = {"ticker": "000001", "side": "buy", "quantity": 1, "limit_price": 10000}
+    with transaction(connection):
+        plan_id = db.save_plan(connection, "run-helpers", plan)
+        assert db.save_plan(connection, "run-helpers", {**plan, "quantity": 2}) == plan_id
+        db.set_gate_result(connection, plan_id, [])
+        order_id = db.record_order_request(connection, plan_id, timestamp)
+    assert connection.execute("SELECT status FROM orders WHERE id=?", (order_id,)).fetchone()[0] == "requested"
+    assert connection.execute("SELECT count(*) FROM order_plans").fetchone()[0] == 1
+    with pytest.raises(ValueError):
+        db.save_plan(connection, "run-helpers", {**plan, "quantity": 3})
+    assert db.daily_order_usage(connection, date(2026, 11, 30)) == (1, {"000001"})
+    assert db.has_unresolved_orders(connection)
+
+
+def test_blocked_plan_cannot_create_request(connection):
+    timestamp = datetime.fromisoformat("2026-11-30T09:20:00+09:00")
+    db.start_run(connection, "run-1", timestamp)
+    with transaction(connection):
+        plan_id = db.save_plan(connection, "run-1", {"ticker": "000001", "side": "buy", "quantity": 1})
+        db.set_gate_result(connection, plan_id, ["STOP_FILE"])
+    with pytest.raises(ValueError):
+        with transaction(connection):
+            db.record_order_request(connection, plan_id, timestamp)
+    assert connection.execute("SELECT count(*) FROM orders").fetchone()[0] == 0
+
+
+def test_unknown_new_request_cannot_be_revised_or_cancelled(connection):
+    timestamp = datetime.fromisoformat("2026-11-30T09:20:00+09:00")
+    db.start_run(connection, "run-1", timestamp)
+    with transaction(connection):
+        plan_id = db.save_plan(connection, "run-1", {"ticker": "000001", "side": "sell", "quantity": 1})
+        db.set_gate_result(connection, plan_id, [])
+        order_id = db.record_order_request(connection, plan_id, timestamp)
+    db.record_order_response(connection, order_id, "unknown")
+    for kind in ("new", "revise", "cancel"):
+        with pytest.raises(ValueError):
+            with transaction(connection):
+                db.record_order_request(connection, plan_id, timestamp, kind=kind)
+    assert connection.execute("SELECT count(*) FROM orders").fetchone()[0] == 1
+
+
+def test_order_usage_counts_utc_requests_in_korean_date(connection):
+    seed_plan(connection)
+    # UTC 날짜는 11/29지만 한국 날짜는 11/30이다.
+    connection.execute(
+        "INSERT INTO orders (plan_id, kind, status, requested_at) VALUES ('plan-1', 'new', 'unknown', ?)",
+        ("2026-11-29T16:00:00+00:00",),
+    )
+    assert db.daily_order_usage(connection, date(2026, 11, 30)) == (1, {"005930"})
+    assert db.daily_order_usage(connection, date(2026, 11, 29)) == (0, set())
+
+
+def test_repeated_fill_is_idempotent_but_conflicting_fill_is_rejected(connection):
+    seed_plan(connection)
+    order_id = request_order(connection)
+    timestamp = datetime.fromisoformat("2026-11-20T09:10:01+09:00")
+    db.record_order_response(connection, order_id, "accepted", order_no="SAMPLE-1", responded_at=timestamp)
+    fill = {"fill_seq": "1", "quantity": 2, "price": 10000, "filled_at": timestamp.isoformat()}
+    db.record_fill(connection, order_id, "SAMPLE-1", fill)
+    db.record_fill(connection, order_id, "SAMPLE-1", fill)
+    with pytest.raises(ValueError):
+        db.record_fill(connection, order_id, "SAMPLE-1", {**fill, "quantity": 1})
+    assert db.fills_for_run(connection, "run-1")[0]["quantity"] == 2
+    assert db.has_unresolved_orders(connection)
