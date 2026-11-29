@@ -21,11 +21,12 @@
 # 5. call(fn, **kwargs): vendor 함수를 실행하고, 실패면 KisError를 낸다.
 #    vendor 함수는 실패해도 메시지만 출력하고 빈 표(또는 None)를 돌려주므로 "잔고 없음"과 "조회 실패"가 구분되지 않는다.
 #    그래서 limit_fetch가 마지막 응답을 기억해 두고 call이 그 응답으로 성공 여부를 판단한다.
+#    - KisError: KIS가 실패라고 답함 (주문이면 거절)
+#    - KisUnknown(KisError의 하위): 네트워크 예외 또는 HTTP 200이 아님 → 주문이면 orders.status=unknown,
+#      당일 주문 조회(kis_broker.find_orders)로 미접수가 확인된 뒤에만 재전송
 #
-# 다음 작업 (주문 때)
-# - 주문 응답이 없으면 접수됐을 수 있으므로 orders.status=unknown으로 두고,
-#   당일 주문·체결 조회(종목·매매구분·수량)로 미접수가 확인된 뒤에만 재전송 (주문번호가 없으므로)
 # - 로그 가리기: vendor의 _DEBUG를 켜지 않는다(헤더의 키·토큰을 출력함). 계좌번호는 mask()로 가림
+# - ponytail: vendor의 requests 호출에 timeout이 없어 서버가 멈추면 무한 대기. 3주차 응답 유실 작업에서 처리
 
 
 import logging
@@ -35,6 +36,7 @@ import threading
 import time
 from pathlib import Path
 
+import requests
 import yaml
 
 VENDOR_DIR = Path(__file__).parent / "vendor"
@@ -47,7 +49,11 @@ _last_response = None
 
 
 class KisError(RuntimeError):
-    pass
+    pass  # KIS가 응답했고 실패라고 답함 (주문이면 거절: 접수 안 됨)
+
+
+class KisUnknown(KisError):
+    pass  # 응답이 없거나 HTTP 오류: 주문이면 접수됐을 수 있음 → unknown, 조회로 확인 전엔 재전송 금지
 
 
 # 환경별로 반드시 있어야 하는 .env 항목 (yaml 키 ← 환경변수)
@@ -139,12 +145,17 @@ def limit_fetch(fetch, interval):
 def call(fn, **kwargs):
     global _last_response
     _last_response = None
-    result = fn(**kwargs)
+    try:
+        result = fn(**kwargs)
+    except requests.RequestException as e:  # 연결 끊김 등: 서버가 받았는지 알 수 없음
+        raise KisUnknown(f"{fn.__name__}: 응답 없음 ({e})") from e
     res = _last_response
     if res is None:
         raise KisError(f"{fn.__name__}: KIS 호출이 없었음 (connect()를 먼저 해야 함)")
     if not res.isOK():
-        raise KisError(f"{fn.__name__}: {res.getErrorCode()} {res.getErrorMessage()}")
+        # HTTP 200이 아니면 vendor가 APIRespError(status_code 있음)를 돌려준다 → 처리 여부 불명확
+        cls = KisUnknown if getattr(res, "status_code", None) is not None else KisError
+        raise cls(f"{fn.__name__}: {res.getErrorCode()} {res.getErrorMessage()}")
     return result
 
 

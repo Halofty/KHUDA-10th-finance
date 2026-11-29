@@ -7,7 +7,7 @@ import time
 import pytest
 import yaml
 
-from khuda_quant.kis.client import KisError, call, limit_fetch, mask, write_config
+from khuda_quant.kis.client import KisError, KisUnknown, call, limit_fetch, mask, write_config
 
 DEMO_ENV = {"KIS_PAPER_APP_KEY": "pk", "KIS_PAPER_APP_SECRET": "ps", "KIS_PAPER_ACCT_STOCK": "50001234"}
 
@@ -133,3 +133,13 @@ def test_call_raises_when_vendor_swallowed_error(clock):
 
     with pytest.raises(KisError, match="EGW00123"):
         call(vendor_fn)
+
+
+def test_call_marks_no_response_as_unknown():
+    import requests
+
+    def order_without_response():
+        raise requests.ConnectionError("reset")
+
+    with pytest.raises(KisUnknown):
+        call(order_without_response)

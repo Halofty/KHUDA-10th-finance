@@ -6,18 +6,34 @@
 #
 # 구조
 # - KisBroker(env): client.connect(env)로 인증한 뒤 vendor 함수를 import한다 (import 전에 yaml이 있어야 하므로)
-# - 모든 vendor 호출은 client.call()로 한다 → 호출 간격 제한, 실패하면 KisError
+# - 모든 vendor 호출은 client.call()로 한다 → 호출 간격 제한, 실패하면 KisError / 응답 없으면 KisUnknown
 # - positions(): 잔고 조회(종목별) → {종목코드: 보유 수량}. 당일 전량 매도한 0주 행은 뺀다
 # - cash_available(ticker): 매수 가능 조회 → 미수 없이 살 수 있는 금액(nrcvb_buy_amt, 원)
-# - 직접 확인: uv run --env-file .env python -m khuda_quant.kis.kis_broker demo
-#
-# 다음 작업: 주문(place), 체결 조회(fills), 취소(cancel)
+# - place(ticker, side, qty, order_type): 현금 주문 → {order_no, org_no}
+#     order_type: best_limit(최유리지정가, 전략팀 결정) | market(시장가). 둘 다 단가 "0"
+#     KisUnknown이면 접수됐을 수 있음 → 호출자가 unknown으로 기록하고 find_orders로 확인 (재전송 금지)
+# - fills(order_no): 당일 주문 한 건의 상태 → {주문·체결·잔량·취소 수량, 체결 금액}. 아직 안 보이면 None
+# - find_orders(ticker, side): 당일 그 종목·매매구분의 주문 전부 (unknown 주문 찾기용)
+# - cancel(order_no, org_no): 잔량 전부 취소 → 취소 주문의 {order_no, org_no}
+#     이미 다 체결됐으면 KIS가 거절(KisError) → 호출자가 fills로 다시 확인
+# - 직접 확인: uv run --env-file .env python -m khuda_quant.kis.kis_broker demo [종목코드]
+#     종목코드를 주면 1주 매수 → 체결 조회 → 잔량 취소 → 다시 조회 → 잔고까지 한 번에 (장중에만)
 import sys
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from khuda_quant.kis import client
+
+ORD_DVSN = {"best_limit": "03", "market": "01"}
+SIDE_CODE = {"sell": "01", "buy": "02"}  # 체결 조회의 매도매수구분
+SIDE_NAME = {code: side for side, code in SIDE_CODE.items()}
+
+
+def today() -> str:
+    return datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y%m%d")
 
 
 def parse_positions(holdings: pd.DataFrame) -> dict[str, int]:
@@ -28,15 +44,44 @@ def parse_positions(holdings: pd.DataFrame) -> dict[str, int]:
     return qty[qty > 0].to_dict()
 
 
+def parse_order(output: pd.DataFrame) -> dict:
+    # 주문·취소 응답 output → 주문번호와 거래소 전송 조직번호(취소할 때 필요). 주문 API는 키가 대문자
+    row = output.rename(columns=str.lower).iloc[0]
+    return {"order_no": row["odno"], "org_no": row["krx_fwdg_ord_orgno"]}
+
+
+def _num(value) -> int:
+    return int(float(value or 0))  # KIS는 숫자를 "1234" 또는 "1234.00" 문자열로 준다
+
+
+def parse_orders(rows: pd.DataFrame) -> list[dict]:
+    # 일별 주문체결 output1 → 주문별 상태. 취소 주문은 원주문과 별도 행으로 나온다(orig_order_no가 채워짐)
+    if rows.empty:
+        return []
+    return [{
+        "order_no": r["odno"], "org_no": r["ord_gno_brno"], "orig_order_no": r["orgn_odno"],
+        "ticker": r["pdno"], "side": SIDE_NAME[r["sll_buy_dvsn_cd"]],
+        "qty": _num(r["ord_qty"]), "filled_qty": _num(r["tot_ccld_qty"]), "filled_amt": _num(r["tot_ccld_amt"]),
+        "remaining_qty": _num(r["rmn_qty"]), "cancelled_qty": _num(r["cnc_cfrm_qty"]),
+    } for _, r in rows.iterrows()]
+
+
 class KisBroker:
     def __init__(self, env: str):
         self.env = env
         self.trenv = client.connect(env)
-        from inquire_balance import inquire_balance  # vendor (connect가 sys.path에 넣음)
+        # vendor (connect가 sys.path에 넣음)
+        from inquire_balance import inquire_balance
+        from inquire_daily_ccld import inquire_daily_ccld
         from inquire_psbl_order import inquire_psbl_order
+        from order_cash import order_cash
+        from order_rvsecncl import order_rvsecncl
 
         self._inquire_balance = inquire_balance
+        self._inquire_daily_ccld = inquire_daily_ccld
         self._inquire_psbl_order = inquire_psbl_order
+        self._order_cash = order_cash
+        self._order_rvsecncl = order_rvsecncl
 
     def _account(self) -> dict:
         return {"env_dv": self.env, "cano": self.trenv.my_acct, "acnt_prdt_cd": self.trenv.my_prod}
@@ -58,11 +103,64 @@ class KisBroker:
         )
         return int(result.loc[0, "nrcvb_buy_amt"])
 
+    def place(self, ticker: str, side: str, qty: int, order_type: str = "best_limit") -> dict:
+        if qty <= 0:
+            raise ValueError(f"주문 수량은 1 이상: {qty}")
+        output = client.call(
+            self._order_cash, **self._account(), ord_dv=side, pdno=ticker,
+            ord_dvsn=ORD_DVSN[order_type], ord_qty=str(qty), ord_unpr="0", excg_id_dvsn_cd="KRX",
+            sll_type="01" if side == "sell" else "",  # 01: 일반매도
+        )
+        return parse_order(output)
+
+    def _orders_today(self, **narrow) -> list[dict]:
+        rows, _ = client.call(
+            self._inquire_daily_ccld, **self._account(), pd_dv="inner",
+            inqr_strt_dt=today(), inqr_end_dt=today(),
+            ccld_dvsn="00", inqr_dvsn="00", inqr_dvsn_3="00", **narrow,  # 전체·역순·전체
+        )
+        return parse_orders(rows)
+
+    def fills(self, order_no: str) -> dict | None:
+        found = [o for o in self._orders_today(sll_buy_dvsn_cd="00", odno=order_no) if o["order_no"] == order_no]
+        return found[0] if found else None
+
+    def find_orders(self, ticker: str, side: str) -> list[dict]:
+        return self._orders_today(sll_buy_dvsn_cd=SIDE_CODE[side], pdno=ticker)
+
+    def cancel(self, order_no: str, org_no: str) -> dict:
+        output = client.call(
+            self._order_rvsecncl, **self._account(), krx_fwdg_ord_orgno=org_no, orgn_odno=order_no,
+            ord_dvsn="00", rvse_cncl_dvsn_cd="02", ord_qty="0", ord_unpr="0",  # 02: 취소
+            qty_all_ord_yn="Y", excg_id_dvsn_cd="KRX",  # 잔량 전부
+        )
+        return parse_order(output)
+
+
+def demo_round_trip(broker: KisBroker, ticker: str, order_type: str) -> None:
+    # 1주 매수 → 체결 조회 → 잔량 취소 → 다시 조회 → 잔고. 응답 필드 확인용이라 원본도 출력
+    print("주문 전 보유:", broker.positions())
+    order = broker.place(ticker, "buy", 1, order_type)
+    print("주문:", order)
+    time.sleep(3)
+    print("체결 조회:", status := broker.fills(order["order_no"]))
+    if status and status["remaining_qty"] > 0:
+        print("취소:", broker.cancel(order["order_no"], order["org_no"]))
+        time.sleep(3)
+        print("취소 후 조회:", broker.fills(order["order_no"]))
+    print("당일 같은 종목 매수 주문:", broker.find_orders(ticker, "buy"))
+    print("주문 후 보유:", broker.positions())
+
 
 if __name__ == "__main__":
     env = sys.argv[1] if len(sys.argv) > 1 else "demo"
     broker = KisBroker(env)
     print(f"계좌 {client.mask(broker.trenv.my_acct)}-{broker.trenv.my_prod} ({env})")
+    if len(sys.argv) > 2:
+        if env != "demo":
+            sys.exit("주문 확인은 모의 계좌(demo)에서만")
+        demo_round_trip(broker, sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "best_limit")
+        sys.exit()
     print("보유:", broker.positions())
     print("매수 가능 금액(005930 기준):", broker.cash_available("005930"))
     # 호출 간격 확인: 잔고 조회 5번을 연달아 —> 초당 호출 초과가 나면 경고 로그
