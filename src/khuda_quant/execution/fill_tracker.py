@@ -1,7 +1,125 @@
-# 체결 확인 — 주문 후 체결·미체결을 확인하고 정책대로 처리
-# - 정책은 config/settings.yaml의 execution 항목을 따른다 (전략팀 결정, 코드에 고정하지 않음)
-#   fill_wait_sec 동안 broker.fills(order_no)로 확인 (unknown 주문은 종목·매매구분으로 먼저 찾아 order_no를 채운다)
-#   → 미체결이면 on_unfilled: cancel(취소) | reprice(정정 후 재주문) | keep(유지)
-#   → 재주문 전 recheck_before_retry면 잔고 재조회 + risk_gate 재통과, max_retries까지
-# - 정정·취소는 KIS order_rvsecncl (취소 가능 수량 먼저 확인)
-# - 결과는 store의 orders(kind: new/revise/cancel), fills에 기록
+# 체결 확인 — 접수된 주문 하나를 끝날 때까지 지켜보고, 미체결 잔량은 정책대로 정정·취소한다
+# - 정책(전략팀 답, docs/strategy-requirements.md 8-3·8-4): 최유리지정가, fill_wait_sec(3분) 기다린 뒤
+#   잔량이 있으면 최유리지정가로 정정(= 취소 후 재주문, 새 주문번호), max_retries번까지. 그래도 남으면 취소하고 현금 보유
+#   정정을 쓰는 이유: store는 계획 하나에 new 주문을 한 번만 허용하고, 다시 낸 주문은 revise로 기록한다
+# - deadline(15:10)이 지나면 더 정정하지 않고 취소한다. 15:20 종가 동시호가에 걸리지 않게
+# - on_unfilled: reprice(정정, 기본) | cancel(정정 없이 바로 취소) | keep(잔량 그대로 두고 끝)
+#
+# 구조
+# - track(broker, connection, plan_id, order_id, order_no, policy, deadline): rebalance가 new 주문 접수 뒤 부른다
+#   POLL_SEC마다 broker.fills(주문번호)로 누적 체결 수량·금액을 보고, DB에 기록된 합과의 차이를 체결 한 건으로 저장
+#   (KIS 일별 체결 조회는 주문별 누적값만 준다. fill_seq = 누적 체결 수량이라 다시 조회해도 같은 행이 된다)
+# - 정정·취소는 db.record_order_request(kind=revise|cancel) → broker 호출 → record_order_response 순서
+#   응답이 없으면(KisUnknown) unknown으로 남기고 멈춘다 (재전송 금지, 복원은 3주차)
+# - 반환: {complete, fills(new 주문의 체결, rebalance가 다시 기록해도 같은 값), filled_qty, filled_amt(정정 주문 포함 전체)}
+#   complete = 마지막 주문의 잔량이 0 (전량 체결 또는 취소 확정)
+# - ponytail: 정정 전 iNAV 괴리·잔고 재확인(recheck_before_retry)은 아직 안 함. iNAV 조회(B)가 생기면 정정 직전에 넣는다
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from khuda_quant.kis.client import KisError, KisUnknown
+from khuda_quant.store import db
+
+KST = ZoneInfo("Asia/Seoul")
+POLL_SEC = 10
+CANCEL_CONFIRM_POLLS = 6  # 취소 뒤 잔량 0을 확인할 때까지 조회 횟수
+
+
+def _recorded(connection, order_id) -> tuple[int, float]:
+    return connection.execute(
+        "SELECT coalesce(sum(quantity), 0), coalesce(sum(quantity * price), 0) FROM fills WHERE order_id=?",
+        (order_id,),
+    ).fetchone()
+
+
+def _save_new_fills(connection, order_id, order_no, status, now) -> None:
+    qty, amt = _recorded(connection, order_id)
+    new_qty, new_amt = status["filled_qty"] - qty, status["filled_amt"] - amt
+    if new_qty <= 0:
+        return
+    with db.transaction(connection):
+        db.record_fill(connection, order_id, order_no, {
+            "fill_seq": str(status["filled_qty"]), "quantity": new_qty,
+            "price": new_amt / new_qty, "filled_at": now.isoformat(),
+        })
+
+
+def _request(connection, broker, plan_id, kind, current, now, order_type):
+    # 정정·취소 요청을 먼저 기록하고 보낸다. 반환: 새 주문 {order_id, order_no, org_no} | None(거절) | "unknown"
+    with db.transaction(connection):
+        order_id = db.record_order_request(connection, plan_id, now, kind=kind)
+    try:
+        if kind == "revise":
+            reply = broker.revise(current["order_no"], current["org_no"], order_type)
+        else:
+            reply = broker.cancel(current["order_no"], current["org_no"])
+    except KisUnknown:
+        with db.transaction(connection):
+            db.record_order_response(connection, order_id, "unknown")
+        return "unknown"
+    except KisError:  # 예: 그 사이 전량 체결돼 정정·취소할 수량이 없음
+        with db.transaction(connection):
+            db.record_order_response(connection, order_id, "rejected", responded_at=now)
+        return None
+    with db.transaction(connection):
+        db.record_order_response(connection, order_id, "accepted", order_no=reply["order_no"], responded_at=now)
+    return {"order_id": order_id, **reply}
+
+
+def track(broker, connection, plan_id, order_id, order_no, policy, deadline: datetime,
+          *, clock=lambda: datetime.now(KST), sleep=time.sleep) -> dict:
+    orders = [{"order_id": order_id, "order_no": order_no, "org_no": None}]
+    on_unfilled = policy.get("on_unfilled", "reprice")
+    retries = 0
+
+    def poll(current):
+        status = broker.fills(current["order_no"])
+        if status is None:  # 접수 직후 아직 조회에 안 보일 수 있다
+            return None
+        current["org_no"] = status["org_no"]
+        _save_new_fills(connection, current["order_id"], current["order_no"], status, clock())
+        return status
+
+    def report(complete):
+        totals = [_recorded(connection, o["order_id"]) for o in orders]
+        rows = connection.execute(
+            "SELECT fill_seq, quantity, price, filled_at FROM fills WHERE order_id=? ORDER BY filled_at", (order_id,),
+        ).fetchall()
+        return {"complete": complete, "fills": [dict(row) for row in rows],
+                "filled_qty": sum(q for q, _ in totals), "filled_amt": round(sum(a for _, a in totals))}
+
+    while True:
+        current = orders[-1]
+        wait_until = min(clock().timestamp() + policy["fill_wait_sec"], deadline.timestamp())
+        while (status := poll(current)) is None or status["remaining_qty"] > 0:
+            if clock().timestamp() >= wait_until:
+                break
+            sleep(POLL_SEC)
+        if status is not None and status["remaining_qty"] == 0:
+            return report(True)
+        if status is None:
+            return report(False)  # 기다려도 조회에 안 보임 → 사람이 확인
+        if on_unfilled == "keep":
+            return report(False)
+
+        if on_unfilled == "reprice" and retries < policy["max_retries"] and clock() < deadline:
+            reply = _request(connection, broker, plan_id, "revise", current, clock(), policy.get("order_type", "best_limit"))
+            if reply == "unknown":
+                return report(False)
+            status = poll(current)  # 정정 직전에 체결된 몫을 원주문에 기록
+            if reply:
+                retries += 1
+                orders.append(reply)
+                continue
+            if status is not None and status["remaining_qty"] == 0:
+                return report(True)  # 정정 거절: 그 사이 전량 체결
+            # 다른 이유로 거절되면 아래에서 취소
+        if _request(connection, broker, plan_id, "cancel", current, clock(), None) == "unknown":
+            return report(False)
+        # 취소 뒤(거절이면 그 사이 전량 체결됐을 수 있음): 잔량 0이 확인될 때까지
+        for _ in range(CANCEL_CONFIRM_POLLS):
+            if (status := poll(current)) is not None and status["remaining_qty"] == 0:
+                return report(True)
+            sleep(POLL_SEC)
+        return report(False)

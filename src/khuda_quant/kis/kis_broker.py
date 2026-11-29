@@ -14,10 +14,11 @@
 #     KisUnknown이면 접수됐을 수 있음 → 호출자가 unknown으로 기록하고 find_orders로 확인 (재전송 금지)
 # - fills(order_no): 당일 주문 한 건의 상태 → {주문·체결·잔량·취소 수량, 체결 금액}. 아직 안 보이면 None
 # - find_orders(ticker, side): 당일 그 종목·매매구분의 주문 전부 (unknown 주문 찾기용)
+# - revise(order_no, org_no, order_type): 잔량 전부를 최유리지정가로 정정 (= 취소 후 재주문) → 정정 주문의 {order_no, org_no}
 # - cancel(order_no, org_no): 잔량 전부 취소 → 취소 주문의 {order_no, org_no}
 #     이미 다 체결됐으면 KIS가 거절(KisError) → 호출자가 fills로 다시 확인
 # - 직접 확인: uv run --env-file .env python -m khuda_quant.kis.kis_broker demo [종목코드]
-#     종목코드를 주면 1주 매수 → 체결 조회 → 잔량 취소 → 다시 조회 → 잔고까지 한 번에 (장중에만)
+#     종목코드를 주면 1주 매수 → 체결 조회 → 잔량 정정 → 정정 주문 조회 → 잔량 취소 → 잔고까지 한 번에 (장중에만)
 import sys
 import time
 from datetime import datetime
@@ -128,26 +129,39 @@ class KisBroker:
     def find_orders(self, ticker: str, side: str) -> list[dict]:
         return self._orders_today(sll_buy_dvsn_cd=SIDE_CODE[side], pdno=ticker)
 
-    def cancel(self, order_no: str, org_no: str) -> dict:
+    def _revise_or_cancel(self, order_no: str, org_no: str, code: str, ord_dvsn: str) -> dict:
         output = client.call(
             self._order_rvsecncl, **self._account(), krx_fwdg_ord_orgno=org_no, orgn_odno=order_no,
-            ord_dvsn="00", rvse_cncl_dvsn_cd="02", ord_qty="0", ord_unpr="0",  # 02: 취소
+            ord_dvsn=ord_dvsn, rvse_cncl_dvsn_cd=code, ord_qty="0", ord_unpr="0",
             qty_all_ord_yn="Y", excg_id_dvsn_cd="KRX",  # 잔량 전부
         )
         return parse_order(output)
 
+    def revise(self, order_no: str, org_no: str, order_type: str = "best_limit") -> dict:
+        # 잔량 전부를 그 시점의 최유리지정가로 다시 냄 = 취소 후 재주문. 새 주문번호가 생긴다
+        return self._revise_or_cancel(order_no, org_no, "01", ORD_DVSN[order_type])
+
+    def cancel(self, order_no: str, org_no: str) -> dict:
+        return self._revise_or_cancel(order_no, org_no, "02", "00")
+
 
 def demo_round_trip(broker: KisBroker, ticker: str, order_type: str) -> None:
-    # 1주 매수 → 체결 조회 → 잔량 취소 → 다시 조회 → 잔고. 응답 필드 확인용이라 원본도 출력
+    # 1주 매수 → 체결 조회 → 잔량 정정 → 정정 주문 조회 → 잔량 취소 → 잔고. 응답 필드 확인용이라 원본도 출력
     print("주문 전 보유:", broker.positions())
     order = broker.place(ticker, "buy", 1, order_type)
     print("주문:", order)
     time.sleep(3)
     print("체결 조회:", status := broker.fills(order["order_no"]))
     if status and status["remaining_qty"] > 0:
-        print("취소:", broker.cancel(order["order_no"], order["org_no"]))
+        revised = broker.revise(order["order_no"], order["org_no"], order_type)
+        print("정정:", revised)
         time.sleep(3)
-        print("취소 후 조회:", broker.fills(order["order_no"]))
+        print("정정 후 원주문:", broker.fills(order["order_no"]))
+        print("정정 주문:", status := broker.fills(revised["order_no"]))
+        if status and status["remaining_qty"] > 0:
+            print("취소:", broker.cancel(revised["order_no"], revised["org_no"]))
+            time.sleep(3)
+            print("취소 후 조회:", broker.fills(revised["order_no"]))
     print("당일 같은 종목 매수 주문:", broker.find_orders(ticker, "buy"))
     print("주문 후 보유:", broker.positions())
 
