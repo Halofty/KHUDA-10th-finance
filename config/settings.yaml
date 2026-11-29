@@ -1,6 +1,6 @@
 # 운용 설정 (커밋한다. 비밀값은 .env). 모의/실전 구분은 jobs/rebalance.py --env paper|live 인자로 한다.
 # - capital, max_order_krw, max_daily_orders
-# - order_window: 주문 가능 시간대 (예: 08:30~20:00). 리밸런싱 ExecCondition(market_day)이 이 값을 읽는다
+# - order_window: 주문 가능 시간대. 리밸런싱 및 향후 ExecCondition(market_day)이 이 값을 읽는다
 # - 비용: fee_rate(매수·매도 수수료), sell_tax_rate(매도 세금) — 백테스트와 주문 계획이 같이 쓴다
 #   (별도 cost_model은 두지 않는다. 슬리피지 모델이 필요해지면 분리)
 # - strategy: 리밸런싱이 실행할 확정 전략 (strategy/ 폴더의 파일 이름과 파라미터)
@@ -18,3 +18,8 @@
 # - notify: 알림 대상 (주소·토큰은 .env)
 #     channel: slack                      # slack | telegram
 #     on: [order, fill, error, mismatch, skip, daily_report]
+
+# 전략팀 요구사항 명세의 주문 가능 시간. 예약 실행 시각과 나머지 값은 별도 합의가 필요하다.
+order_window: "09:15~15:10"
+# 2주차 사전 점검에서 미확정 한도는 주문 허용에 사용하지 않는다.
+# max_order_krw, max_daily_orders는 팀이 확정한 값을 입력한다.
