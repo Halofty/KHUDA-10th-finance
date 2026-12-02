@@ -78,7 +78,7 @@ def parse_orders(rows: pd.DataFrame) -> list[dict]:
         "order_no": r["odno"], "org_no": r["ord_gno_brno"], "orig_order_no": r["orgn_odno"],
         "ticker": r["pdno"], "side": SIDE_NAME[r["sll_buy_dvsn_cd"]],
         "qty": _num(r["ord_qty"]), "filled_qty": _num(r["tot_ccld_qty"]), "filled_amt": _num(r["tot_ccld_amt"]),
-        "remaining_qty": _num(r["rmn_qty"]), "cancelled_qty": _num(r["cnc_cfrm_qty"]),
+        "remaining_qty": _num(r["rmn_qty"]), "cancelled_qty": _num(r["cncl_cfrm_qty"]),
     } for _, r in rows.iterrows()]
 
 

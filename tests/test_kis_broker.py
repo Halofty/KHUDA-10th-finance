@@ -24,10 +24,10 @@ def test_partial_fill_then_cancel_rows():
     # 10주 중 4주 체결, 잔량 6주 취소: 원주문 행과 취소 주문 행이 따로 나온다
     rows = pd.DataFrame([
         {"odno": "0000117057", "ord_gno_brno": "91252", "orgn_odno": "", "pdno": "069500", "sll_buy_dvsn_cd": "02",
-         "ord_qty": "10", "tot_ccld_qty": "4", "tot_ccld_amt": "140000.00", "rmn_qty": "0", "cnc_cfrm_qty": "6"},
+         "ord_qty": "10", "tot_ccld_qty": "4", "tot_ccld_amt": "140000.00", "rmn_qty": "0", "cncl_cfrm_qty": "6"},
         {"odno": "0000117060", "ord_gno_brno": "91252", "orgn_odno": "0000117057", "pdno": "069500",
          "sll_buy_dvsn_cd": "02", "ord_qty": "6", "tot_ccld_qty": "0", "tot_ccld_amt": "0", "rmn_qty": "0",
-         "cnc_cfrm_qty": "6"},
+         "cncl_cfrm_qty": "6"},
     ])
     original, cancel = parse_orders(rows)
     assert original == {"order_no": "0000117057", "org_no": "91252", "orig_order_no": "", "ticker": "069500",

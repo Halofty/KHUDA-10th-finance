@@ -14,7 +14,7 @@
 #
 # 4. 호출 제한기: connect()가 vendor의 ka._url_fetch(모든 API 함수가 거치는 공통 호출)를 limit_fetch로 감싼다.
 #    vendor 파일은 고치지 않는다. vendor 함수는 호출할 때마다 ka._url_fetch를 찾으므로 감싼 함수가 쓰인다.
-#    - lock으로 한 번에 하나씩, 최소 간격(INTERVAL: demo 0.5초, real 1/15초)을 지킨다. 연속조회 다음 페이지도 포함
+#    - lock으로 한 번에 하나씩, 최소 간격(INTERVAL: demo 1초, real 1/15초)을 지킨다. 연속조회 다음 페이지도 포함
 #    - 조회(GET): EGW00201(초당 호출 초과)이면 1초 쉬고 다시 (최대 RATE_LIMIT_RETRIES번)
 #    - 주문(POST): 자동 재시도 안 함
 #
@@ -41,7 +41,7 @@ import yaml
 
 VENDOR_DIR = Path(__file__).parent / "vendor"
 SERVERS = {"demo": "vps", "real": "prod"}
-INTERVAL = {"demo": 0.5, "real": 1 / 15}  # 최소 호출 간격(초)
+INTERVAL = {"demo": 1.0, "real": 1 / 15}  # 최소 호출 간격(초). demo 0.5초에서 EGW00201 남(26.12.02)
 RATE_LIMIT_CODE = "EGW00201"
 RATE_LIMIT_RETRIES = 3
 # ponytail: 마지막 응답 하나만 기억 — 한 프로세스에서 한 스레드로 호출한다고 가정. 여러 스레드면 threading.local로 바꾼다
