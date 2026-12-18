@@ -10,8 +10,8 @@
 #   ⑤ 주문 가능 금액 재조회(inquire_psbl_order) → ⑥ 매수 재계산 → 사전 점검 → 매수 주문 → 체결 확인
 #   → 미체결 처리 → 사후 대조(reconcile) → SQLite 기록 → 알림
 # - 처음 시작할 때(보유 0)도 같은 흐름으로 목표 비중만큼 매수한다
-# 2주차: 실행 순서·잠금·기록·사전 점검을 연결한다. 미완성 팀 모듈은 아래 Services
-# 인터페이스를 통해 연결한다. --input은 예시/검증용 계획이며 계좌에 접속하지 않는다.
+# 2주차: 실행 순서·잠금·기록·사전 점검을 연결한다. 팀 모듈은 아래 Services 인터페이스로 받고,
+# 실제 연결은 khuda_quant.kis.services.KisServices가 한다. --input은 예시/검증용 계획이며 계좌에 접속하지 않는다.
 
 import argparse
 from collections import Counter
@@ -460,8 +460,6 @@ def main(argv=None, *, services=None):
         parser.error("--input은 plan 모드에서만 사용할 수 있습니다")
     if args.input and services is not None:
         parser.error("--input과 실제 서비스 연결을 함께 사용하지 않습니다")
-    if services is None and not args.input:
-        parser.error("전략·주문 계획·체결 담당 모듈 연결 전입니다. 로컬 검증은 --input을 지정하세요.")
     try:
         settings = yaml.safe_load(args.settings.read_text(encoding="utf-8")) or {}
         if not isinstance(settings, Mapping):
@@ -478,6 +476,12 @@ def main(argv=None, *, services=None):
             parser.error("검증용 입력은 실제 운용 DB에 기록할 수 없습니다")
         notifier = Notifier(settings.get("notify"), environ={})
     else:
+        if services is None:
+            from khuda_quant.kis.services import KisServices  # --input 검증에는 KIS·시세 모듈이 필요 없다
+            try:
+                services = KisServices(KIS_ENV[args.env], settings)
+            except ValueError as exc:
+                parser.error(str(exc))
         db_path = args.db or ROOT / "data" / f"operations-{args.env}.sqlite3"
         notifier = Notifier(settings.get("notify"))
     result = run_rebalance(services, settings=settings, db_path=db_path, lock_path=ROOT / "data" / "rebalance.lock",

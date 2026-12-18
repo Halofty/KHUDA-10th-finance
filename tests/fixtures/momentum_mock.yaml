@@ -1,0 +1,21 @@
+# 연결 시험용 momentum 설정 — 모의 계좌(--env paper)에서만 쓴다. 확정 전략·한도가 아니다 (그건 config/settings.yaml)
+# 실행: uv run --env-file .env python jobs/rebalance.py --settings tests/fixtures/momentum_mock.yaml --db data/wire-1.sqlite3
+# tests/test_services.py도 이 파일을 읽는다
+max_order_krw: 4500000     # 모의 잔고 약 1,000만원 × 종목당 40% = 약 400만원
+max_daily_orders: 30       # 정정·취소 요청도 건수에 들어간다 (주문 1건에 최대 5건)
+order_window: "09:15~15:10"
+strategy:
+  name: momentum
+  # 후보 종목과 params는 백테스트(examples/week2/prices.csv, momentum 기본값)와 같게 둔다
+  tickers: ["091160", "102970", "117700"]   # KODEX 반도체, 증권, 건설
+  params: {lookback: 20, top_n: 2, invested: 0.8}
+  version: momentum-20-2-0.8-v1   # params를 바꾸면 전략이 내는 버전과 달라져 TARGETS_INVALID로 멈춘다
+execution:                 # 대기·재주문은 전략팀 답변(strategy-requirements.md 8-3, 8-8)
+  order_type: market       # 전략팀 결정은 best_limit. rebalance가 아직 받지 않아 임시로 market
+  fill_wait_sec: 180
+  on_unfilled: reprice
+  max_retries: 3
+  recheck_before_retry: true
+notify:
+  channel: stdout          # Slack 도착을 확인할 때 slack으로 바꾸고 .env에 SLACK_WEBHOOK_URL을 넣는다
+  "on": [plan, order, fill, error, mismatch, skip]

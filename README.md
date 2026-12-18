@@ -54,7 +54,7 @@ src/khuda_quant/
   strategy/             core(공통 규칙), universe·risk(공통 단계), momentum 등 전략 후보 파일
   backtest/             run_bt (bt), metrics (성과·검증)
   execution/            order_planner, risk_gate, broker, fill_tracker, reconcile
-  kis/                  client, kis_broker, vendor/(open-trading-api 예제 원본)
+  kis/                  client, kis_broker, services(리밸런싱 연결), vendor/(open-trading-api 예제 원본)
   store/                schema.sql, db (SQLite)
   reporting/            notifier (Slack)
 ```
@@ -76,6 +76,7 @@ src/khuda_quant/
 | systemd timer | `deploy/systemd/rebalance.timer`·`.service`(주간), `daily.timer`·`.service`(평일), `install.sh` |
 | 거래일 판단 | `src/khuda_quant/market_day.py`, `config/krx_holidays.toml` |
 | 잔고 조회·주문 | `src/khuda_quant/execution/broker.py`, `src/khuda_quant/kis/kis_broker.py` |
+| 리밸런싱 ↔ 각 모듈 연결 (어댑터) | `src/khuda_quant/kis/services.py` |
 | 체결 확인·미체결 처리 | `src/khuda_quant/execution/fill_tracker.py` (정책은 `settings.yaml`의 `execution`) |
 | 사후 대조 | `src/khuda_quant/execution/reconcile.py` |
 | KIS 호출 | `src/khuda_quant/kis/client.py`, `src/khuda_quant/kis/vendor/` |
@@ -135,7 +136,7 @@ uv run pytest -q
 ```
 
 운용 흐름에 연결할 팀 모듈의 인터페이스와 미확정 설정은 `docs/progress.md`의 26.11.28. 기록을 참고한다.
-실제 KIS 계좌·전략·주문 계획·체결 모듈 연결이 끝나기 전에는 `--input`을 지정한 로컬 계획 검증만 가능하다.
+`--input` 없이 실행하면 `kis/services.py`가 실제 시세·전략·KIS 계좌를 연결한다. `settings.yaml`에 `strategy`(`name`, `tickers`)와 주문 한도가 있어야 한다.
 
 ## 아직 구현하지 않은 것
 

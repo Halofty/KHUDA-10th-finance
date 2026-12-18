@@ -5,6 +5,7 @@
 #   (별도 cost_model은 두지 않는다. 슬리피지 모델이 필요해지면 분리)
 # - strategy: 리밸런싱이 실행할 확정 전략 (strategy/ 폴더의 파일 이름과 파라미터)
 #     name: momentum                      # → src/khuda_quant/strategy/momentum.py
+#     tickers: ["091160", "102970"]       # 후보 종목. 반드시 따옴표로 감싼다 (앞자리 0, 숫자로 읽히는 것 방지)
 #     params: {lookback: 20, top_n: 3}
 #   전략을 바꿀 때는 jobs/backtest.py로 검증한 뒤 이 항목을 고쳐 커밋한다.
 # - execution: 체결 정책 — 전략팀 방향에 따라 수정 (docs/architecture/architecture.md "체결 정책")

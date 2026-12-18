@@ -8,6 +8,7 @@
 # - KisBroker(env): client.connect(env)로 인증한 뒤 vendor 함수를 import한다 (import 전에 yaml이 있어야 하므로)
 # - 모든 vendor 호출은 client.call()로 한다 → 호출 간격 제한, 실패하면 KisError / 응답 없으면 KisUnknown
 # - positions(): 잔고 조회(종목별) → {종목코드: 보유 수량}. 당일 전량 매도한 0주 행은 뺀다
+# - holdings(): 같은 조회에서 매도 가능 수량·평가금액까지 → {종목코드: {qty, sellable, value}} (kis/services.py가 쓴다)
 # - cash_available(ticker): 매수 가능 조회 → 미수 없이 살 수 있는 금액(nrcvb_buy_amt, 원)
 # - place(ticker, side, qty, order_type): 현금 주문 → {order_no, org_no}
 #     order_type: best_limit(최유리지정가, 전략팀 결정) | market(시장가). 둘 다 단가 "0"
@@ -60,6 +61,12 @@ def parse_positions(holdings: pd.DataFrame) -> dict[str, int]:
     return qty[qty > 0].to_dict()
 
 
+def parse_holdings(holdings: pd.DataFrame) -> dict[str, dict]:
+    # ord_psbl_qty(주문 가능 수량)·evlu_amt(평가금액)는 KIS 문서 기준, 모의에서 확인 전
+    return {r["pdno"]: {"qty": _num(r["hldg_qty"]), "sellable": _num(r["ord_psbl_qty"]), "value": _num(r["evlu_amt"])}
+            for _, r in holdings.iterrows() if _num(r["hldg_qty"]) > 0}
+
+
 def parse_order(output: pd.DataFrame) -> dict:
     # 주문·취소 응답 output → 주문번호와 거래소 전송 조직번호(취소할 때 필요). 주문 API는 키가 대문자
     row = output.rename(columns=str.lower).iloc[0]
@@ -106,14 +113,19 @@ class KisBroker:
     def _account(self) -> dict:
         return {"env_dv": self.env, "cano": self.trenv.my_acct, "acnt_prdt_cd": self.trenv.my_prod}
 
-    def positions(self) -> dict[str, int]:
-        # ponytail: 보유 수량(hldg_qty)만 반환,  매도 가능 수량(ord_psbl_qty)이 따로 필요해지면 함께 return
+    def _balance(self) -> pd.DataFrame:
         holdings, _ = client.call(
             self._inquire_balance, **self._account(),
             afhr_flpr_yn="N", inqr_dvsn="02", unpr_dvsn="01",  # 02: 종목별
             fund_sttl_icld_yn="N", fncg_amt_auto_rdpt_yn="N", prcs_dvsn="00",  # 00: 전일매매 포함
         )
-        return parse_positions(holdings)
+        return holdings
+
+    def positions(self) -> dict[str, int]:
+        return parse_positions(self._balance())
+
+    def holdings(self) -> dict[str, dict]:
+        return parse_holdings(self._balance())
 
     def cash_available(self, ticker: str) -> int:
         # vendor 설명: 가능 금액·수량은 시장가(01)로 조회해야 증거금율이 반영, 시장가는 단가 "0"
@@ -200,7 +212,7 @@ if __name__ == "__main__":
             sys.exit("주문 확인은 모의 계좌(demo)에서만")
         demo_round_trip(broker, sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "best_limit")
         sys.exit()
-    print("보유:", broker.positions())
+    print("보유:", broker.holdings())
     print("매수 가능 금액(005930 기준):", broker.cash_available("005930"))
     print("시세(069500):", broker.quote("069500"))
     # 호출 간격 확인: 잔고 조회 5번을 연달아 —> 초당 호출 초과가 나면 경고 로그
