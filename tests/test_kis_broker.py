@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from khuda_quant.kis.kis_broker import parse_order, parse_orders, parse_positions, parse_quote
+from khuda_quant.kis.kis_broker import parse_holdings, parse_order, parse_orders, parse_positions, parse_quote
 
 
 def test_positions_keep_leading_zero_and_drop_sold_out():
@@ -13,6 +13,13 @@ def test_positions_keep_leading_zero_and_drop_sold_out():
 
 def test_empty_account_has_no_positions():
     assert parse_positions(pd.DataFrame()) == {}
+
+
+def test_holdings_include_sellable_quantity_and_value():
+    rows = pd.DataFrame({"pdno": ["005930", "069500"], "hldg_qty": ["3", "0"], "ord_psbl_qty": ["2", "0"],
+                         "evlu_amt": ["210000", "0"]})
+    assert parse_holdings(rows) == {"005930": {"qty": 3, "sellable": 2, "value": 210000}}
+    assert parse_holdings(pd.DataFrame()) == {}
 
 
 def test_order_response_keys_are_uppercase():

@@ -1,0 +1,119 @@
+# 연결 어댑터 — jobs/rebalance.py의 Services 약속에 맞춰 시세·전략·주문 계획·KIS·체결·대조 모듈을 잇는다
+# 계산이나 판단은 하지 않고, 각 모듈을 부른 뒤 rebalance가 기대하는 형식으로 바꿔 넘긴다
+#
+# 구조
+# - KisServices(env, settings): env는 demo | real. settings에서 쓰는 값
+#     strategy.tickers(후보 종목, 따옴표로 감싼 6자리), strategy.name·params, execution.order_type, order_window
+#   KIS 접속은 처음 필요할 때 한다(broker). 그래야 인증 실패도 rebalance가 runs에 남기고 알린다
+# - refresh_prices: 직전 거래일까지 일봉 수집 → 검증. 문제는 data_problems로 넘겨 risk_gate가 막는다 (DATA_INVALID)
+#     현재가는 후보 + 보유 종목 전부 (후보에서 빠진 보유 종목도 매도하려면 시세가 있어야 점검을 통과한다)
+# - target_weights: 등록된 전략 실행 / account: 잔고 + 주문 가능 금액 / order_plans: plan_orders 결과를 이름 붙은 행으로
+# - place: KisError(거절) → rejected, KisUnknown(응답 없음) → unknown
+#     구분하지 않으면 확실한 거절도 unknown으로 남아 다음 실행이 UNRESOLVED_ORDERS로 막힌다
+# - track: fill_tracker에 broker와 마감 시각(order_window 끝)을 붙여 넘긴다
+# - reconcile: 실행 전 잔고 ± 이번 체결 = 예상 수량, 실제 잔고와 비교
+
+import logging
+import time as time_module
+from collections import Counter
+from datetime import datetime, time
+from functools import cached_property
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from khuda_quant.data.fetchers import FdrFetcher
+from khuda_quant.data.validators import validate_prices
+from khuda_quant.execution import fill_tracker
+from khuda_quant.execution.order_planner import plan_orders
+from khuda_quant.execution.reconcile import compare_positions
+from khuda_quant.execution.risk_gate import valid_ticker
+from khuda_quant.kis.client import KisError, KisUnknown
+from khuda_quant.kis.kis_broker import ORD_DVSN, KisBroker
+from khuda_quant.market_day import is_trading_day
+from khuda_quant.strategy.core import load_strategy
+
+KST = ZoneInfo("Asia/Seoul")
+HISTORY_DAYS = 90  # 수집할 달력 일수(약 60거래일). ponytail: 더 긴 이력이 필요한 전략이 오면 늘린다
+
+
+class KisServices:
+    def __init__(self, env, settings, *, broker=None, clock=lambda: datetime.now(KST), sleep=time_module.sleep):
+        self.broker_env, self.settings, self.clock, self.sleep = env, settings, clock, sleep
+        self.tickers = (settings.get("strategy") or {}).get("tickers")
+        if (not isinstance(self.tickers, list) or not self.tickers or len(set(self.tickers)) != len(self.tickers)
+                or not all(valid_ticker(ticker) for ticker in self.tickers)):
+            raise ValueError('settings의 strategy.tickers에 중복 없는 6자리 종목코드 목록이 필요합니다 (예: ["091160", "102970"])')
+        self.order_type = (settings.get("execution") or {}).get("order_type", "best_limit")
+        if self.order_type not in ORD_DVSN:
+            raise ValueError(f"execution.order_type은 {', '.join(ORD_DVSN)} 중 하나여야 합니다")
+        if broker is not None:
+            self.broker = broker
+
+    @cached_property
+    def broker(self):
+        return KisBroker(self.broker_env)
+
+    def refresh_prices(self, execution_date, settings):
+        start = pd.Timestamp(execution_date) - pd.Timedelta(days=HISTORY_DAYS)
+        days = pd.date_range(start, execution_date, inclusive="left")  # 실행일 당일의 미완성 일봉은 쓰지 않는다
+        sessions = pd.DatetimeIndex([day for day in days if is_trading_day(day.date())])
+        closes, problems = {}, []
+        for ticker in self.tickers:
+            bars = FdrFetcher().fetch(ticker, f"{start:%Y-%m-%d}", f"{sessions[-1]:%Y-%m-%d}").data
+            problems += [f"{ticker}: {p}" for p in validate_prices(bars, sessions, start, sessions[-1])]
+            closes[ticker] = pd.Series(bars["close"].to_numpy(), index=pd.to_datetime(bars["date"]))
+        if problems:  # DB와 알림에는 DATA_INVALID만 남으므로 어느 종목인지는 로그로 남긴다
+            logging.warning("시세 문제: %s", "; ".join(problems))
+        tickers = dict.fromkeys([*self.tickers, *self.broker.holdings()])
+        return {"prices": pd.DataFrame(closes).sort_index(), "data_problems": problems,
+                "quotes": {ticker: self.broker.quote(ticker) for ticker in tickers}}
+
+    def target_weights(self, market, execution_date, settings):
+        strategy = settings["strategy"]
+        sessions = pd.DatetimeIndex([pd.Timestamp(execution_date)])
+        return load_strategy(strategy["name"])(market["prices"], sessions, **(strategy.get("params") or {}))
+
+    def account(self, tickers):
+        held = self.broker.holdings()
+        return {
+            "positions": {ticker: row["qty"] for ticker, row in held.items()},
+            "sellable": {ticker: row["sellable"] for ticker, row in held.items()},
+            "market_values": {ticker: row["value"] for ticker, row in held.items()},
+            "cash_available": self.broker.cash_available(tickers[0]),
+        }
+
+    def order_plans(self, targets, market, account, settings, *, side=None):
+        equity = account["cash_available"] + sum(account["market_values"].values())
+        rows = plan_orders(
+            "", {row["ticker"]: row["target_weight"] for row in targets}, account["positions"],
+            {ticker: quote["price"] for ticker, quote in market["quotes"].items()},
+            equity, account["cash_available"], sellable=account["sellable"],
+        )  # plan_id·run_id는 rebalance의 store가 붙이므로 쓰지 않는다
+        return [{"ticker": ticker, "side": row_side, "quantity": quantity, "limit_price": limit}
+                for _, _, ticker, row_side, quantity, limit in rows if side in (None, row_side)]
+
+    def quote(self, ticker):
+        return self.broker.quote(ticker)
+
+    def place(self, plan):
+        try:
+            reply = self.broker.place(plan["ticker"], plan["side"], plan["quantity"], self.order_type)
+        except KisUnknown:  # KisError의 하위라 먼저 잡는다
+            return {"status": "unknown"}
+        except KisError as error:
+            logging.warning("KIS 주문 거절: %s", error)
+            return {"status": "rejected"}
+        return {"status": "accepted", "order_no": reply["order_no"]}
+
+    def track(self, connection, plan_id, order_id, order_no, plan, policy):
+        end = time.fromisoformat(self.settings["order_window"].split("~")[1].strip())
+        deadline = datetime.combine(self.clock().date(), end, KST)
+        return fill_tracker.track(self.broker, connection, plan_id, order_id, order_no, policy, deadline,
+                                  clock=self.clock, sleep=self.sleep)
+
+    def reconcile(self, before, after, fills):
+        expected = Counter(before["positions"])
+        for fill in fills:
+            expected[fill["ticker"]] += fill["quantity"] if fill["side"] == "buy" else -fill["quantity"]
+        return compare_positions(dict(expected), after["positions"]).to_dict("records")
