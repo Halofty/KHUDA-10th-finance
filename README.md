@@ -44,7 +44,7 @@
 ```
 config/                 휴장일(krx_holidays.toml), 운용 설정·확정 전략(settings.yaml)
 deploy/systemd/         service, timer, 설치 스크립트
-docs/                   구현 계획(planning.md), 진행 기록(progress.md), 전략 요구사항(strategy-requirements.md), 주문 장애 재현·실전 전환 점검표(order-checklist.md), architecture/(구조도·설계 문서)
+docs/                   구현 계획(planning.md), 진행 기록(progress.md), 전체 흐름 점검·남은 일(flow-check.md), 전략 요구사항(strategy-requirements.md), 주문 장애 재현·실전 전환 점검표(order-checklist.md), architecture/(구조도·설계 문서)
 jobs/                   실행 진입점: fetch_prices·backtest(연구), rebalance·daily(운용)
 tests/                  pytest
 data/market/            Parquet 시세 raw/(원본)·std/(표준) (커밋 안 함)
@@ -140,5 +140,5 @@ uv run pytest -q
 
 ## 아직 구현하지 않은 것
 
-전략·주문 계획·KIS 주문 및 체결 확인·잔고 대조 모듈과의 실제 연결, 운용 한도·체결 정책 합의,
+단계별 구현 현황과 남은 일은 `docs/flow-check.md`에 정리한다. KIS 모의 계좌에서의 전체 흐름 실행, 운용 한도·체결 정책 합의,
 KIS 휴장일 대조·ExecCondition의 건너뜀 기록, 재시작 복원, 실제 알림 수신 확인과 서버 배포는 후속 구현 대상이다.
