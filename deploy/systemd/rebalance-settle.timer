@@ -1,0 +1,11 @@
+[Unit]
+Description=KHUDA outstanding order settlement schedule
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:16:00 Asia/Seoul
+AccuracySec=1s
+Persistent=true
+Unit=rebalance-settle.service
+
+[Install]
+WantedBy=timers.target
