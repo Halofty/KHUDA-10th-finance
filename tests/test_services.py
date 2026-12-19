@@ -65,7 +65,7 @@ class KisDouble:
         self.held[ticker] = self.held.get(ticker, 0) + sign * done - self.lost
         self.cash -= sign * done * price
         self.orders[no] = {"order_no": no, "org_no": "91252", "orig_order_no": orig, "ticker": ticker, "side": side, "qty": qty,
-                           "filled_qty": done, "filled_amt": done * price, "remaining_qty": qty - done, "cancelled_qty": 0}
+                           "filled_qty": done, "filled_amt": done * price, "remaining_qty": qty - done, "cancelled_qty": 0, "rejected_qty": 0}
         return {"order_no": no, "org_no": "91252"}
 
     def place(self, ticker, side, qty, order_type):
@@ -257,6 +257,22 @@ def test_revise_is_checked_again_right_before_sending(flow, monkeypatch, tmp_pat
     run = flow(start=start, fill=lambda n, qty: 0)
     assert [kind for (kind,) in run.query("SELECT kind FROM orders ORDER BY id")] == kinds
     assert run.reason == "ORDER_NOT_FULLY_FILLED" and run.broker.open_qty() == 0
+
+
+def test_blank_remaining_quantity_is_not_taken_as_finished(flow, monkeypatch):
+    real = KisDouble.fills
+    monkeypatch.setattr(KisDouble, "fills", lambda self, no: {**real(self, no), "remaining_qty": 0})  # 공란은 0으로 읽힌다
+    run = flow(fill=lambda n, qty: 0)
+    assert run.reason == "ORDER_NOT_FULLY_FILLED" and run.broker.open_qty() == 0
+
+
+def test_order_rejected_by_the_exchange_is_finished(flow, monkeypatch):
+    real = KisDouble.fills
+    monkeypatch.setattr(KisDouble, "fills", lambda self, no: {
+        **real(self, no), "remaining_qty": 0, "rejected_qty": self.orders[no]["qty"]})
+    run = flow(fill=lambda n, qty: 0)
+    assert run.reason == "ORDER_NOT_FULLY_FILLED" and not run.elapsed
+    assert flow("plan").reason != "UNRESOLVED_ORDERS"
 
 
 def test_one_failed_fill_query_does_not_stop_the_run(flow, monkeypatch):

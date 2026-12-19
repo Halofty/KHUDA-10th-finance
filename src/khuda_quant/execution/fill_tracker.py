@@ -19,13 +19,14 @@
 #   응답이 없으면(KisUnknown) unknown으로 남기고 멈춘다 (재전송 금지) → 이어서 settle이 확인한다
 # - 예상 못 한 오류·Ctrl+C면 남은 수량 취소를 한 번 보내고 오류를 그대로 올린다 (keep이면 보내지 않음)
 # - 반환: {complete, fills(new 주문의 체결, rebalance가 다시 기록해도 같은 값), filled_qty, filled_amt(정정 주문 포함 전체)}
-#   complete = 마지막 주문의 잔량이 0 (전량 체결 또는 취소 확정)이고, 정정 전 주문의 체결도 모두 조회해 기록함
+#   complete = 마지막 주문이 끝났고(전량 체결 또는 취소 확정), 정정 전 주문의 체결도 모두 조회해 기록함
 # - settle(broker, connection, plan_id, cancel): 끝나지 않은 계획 하나를 정리한다. 멈춘 직후와 다음 실행 시작 때 쓴다
 #   주문한 날의 주문 목록(find_orders)에서 ① 응답이 없거나 기록하지 못한 요청을 목록에 맞춰 기록하고 ② 체결을 기록하고 ③ 남은 수량을 취소
 #   접수 여부: 신규 = 종목·방향·수량이 같은 주문이 정확히 하나, 정정·취소 = 원주문번호가 우리 주문. 새로 주문하지는 않는다
 #   신규·정정은 요청 뒤 UNSEEN_SEC가 지나도 안 보여야 접수 안 됨으로 본다 (목록에 늦게 보일 수 있음)
-#   끝 = 마지막 주문의 체결 + 취소 = 주문 수량. 정정된 원주문은 잔량·취소가 모두 0으로 나와 잔량만 보면 새 주문을 놓친다
 #   지난 날짜의 주문은 장 마감으로 효력이 끝났으므로 체결만 기록한다. 확인하지 못하면 False → 다음 실행이 막힌다
+# - 주문의 끝(_closed) = 잔량 0이고 체결 + 취소 + 거부 = 주문 수량. 잔량만 보면 안 된다:
+#   정정된 원주문은 잔량·취소가 모두 0으로 나와 새 주문을 놓치고, 잔량이 공란인 응답은 0으로 읽혀 미체결을 놓친다
 # - ponytail: HTS로 낸 주문이 같은 종목·방향·수량이면 우리 주문과 구별하지 못한다. 문제가 되면 주문 시각까지 비교
 # - ponytail: 정정 전 잔고 재확인(recheck_before_retry)은 안 함. 잔량만 정정하므로 수량이 늘지 않는다
 import logging
@@ -39,7 +40,7 @@ from khuda_quant.store import db
 
 KST = ZoneInfo("Asia/Seoul")
 POLL_SEC = 10
-CANCEL_CONFIRM_POLLS = 6  # 취소 뒤 잔량 0을 확인할 때까지 조회 횟수
+CANCEL_CONFIRM_POLLS = 6  # 취소 뒤 끝난 것을 확인할 때까지 조회 횟수
 SETTLE_SEC = 120  # settle이 확인을 계속하는 시간. 15:20 종가 동시호가 전에 끝나야 한다
 SETTLE_CANCELS = 3  # settle이 보내는 취소 횟수. 남은 수량이 없으면 거절될 뿐이라 여러 번 보내도 된다
 UNSEEN_SEC = 60  # 신규·정정 요청이 이만큼 지나도 주문 목록에 없으면 접수되지 않은 것으로 본다
@@ -142,11 +143,11 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, may_
     while True:
         current = orders[-1]
         wait_until = min(clock().timestamp() + policy["fill_wait_sec"], deadline.timestamp())
-        while (status := poll(current)) is None or status["remaining_qty"] > 0:
+        while (status := poll(current)) is None or not _closed(status):
             if clock().timestamp() >= wait_until:
                 break
             sleep(POLL_SEC)
-        if status is not None and status["remaining_qty"] == 0:
+        if status is not None and _closed(status):
             return report(True)
         status = status or current.get("seen")  # 마지막 조회만 실패했으면 그 전에 본 상태로 정한다
         if current["org_no"] is None:
@@ -165,14 +166,14 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, may_
             if reply:
                 retries += 1
                 continue
-            if status is not None and status["remaining_qty"] == 0:
+            if status is not None and _closed(status):
                 return report(True)  # 정정 거절: 그 사이 전량 체결
             # 다른 이유로 거절되면 아래에서 취소
         if _request(connection, broker, plan_id, "cancel", current, clock(), None) == "unknown":
             return report(False)
-        # 취소 뒤(거절이면 그 사이 전량 체결됐을 수 있음): 잔량 0이 확인될 때까지
+        # 취소 뒤(거절이면 그 사이 전량 체결됐을 수 있음): 끝난 것이 확인될 때까지
         for _ in range(CANCEL_CONFIRM_POLLS):
-            if (status := poll(current)) is not None and status["remaining_qty"] == 0:
+            if (status := poll(current)) is not None and _closed(status):
                 return report(True)
             sleep(POLL_SEC)
         return report(False)
@@ -184,7 +185,7 @@ def _accepted(connection, plan_id) -> list[tuple[int, str]]:
 
 
 def _closed(row) -> bool:
-    return row["remaining_qty"] == 0 and row["filled_qty"] + row["cancelled_qty"] >= row["qty"]
+    return row["remaining_qty"] == 0 < row["qty"] <= row["filled_qty"] + row["cancelled_qty"] + row["rejected_qty"]
 
 
 def _sync_requests(connection, plan_id, quantity, rows, at, live) -> bool:

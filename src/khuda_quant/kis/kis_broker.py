@@ -9,11 +9,12 @@
 # - 모든 vendor 호출은 client.call()로 한다 → 호출 간격 제한, 실패하면 KisError / 응답 없으면 KisUnknown
 # - positions(): 잔고 조회(종목별) → {종목코드: 보유 수량}. 당일 전량 매도한 0주 행은 뺀다
 # - holdings(): 같은 조회에서 매도 가능 수량·평가금액까지 → {종목코드: {qty, sellable, value}} (kis/services.py가 쓴다)
+#     보유 종목에 공란이 있으면 ValueError
 # - cash_available(ticker): 매수 가능 조회 → 미수 없이 살 수 있는 금액(nrcvb_buy_amt, 원)
 # - place(ticker, side, qty, order_type): 현금 주문 → {order_no, org_no}
 #     order_type: best_limit(최유리지정가, 전략팀 결정) | market(시장가). 둘 다 단가 "0"
 #     KisUnknown이면 접수됐을 수 있음 → 호출자가 unknown으로 기록하고 find_orders로 확인 (재전송 금지)
-# - fills(order_no): 당일 주문 한 건의 상태 → {주문·체결·잔량·취소 수량, 체결 금액}. 아직 안 보이면 None
+# - fills(order_no): 당일 주문 한 건의 상태 → {주문·체결·잔량·취소·거부 수량, 체결 금액}. 아직 안 보이면 None
 # - find_orders(ticker, side, day): 그 날짜(YYYYMMDD, 기본 당일)의 그 종목·매매구분 주문 전부 (fill_tracker.settle이 쓴다)
 # - quote(ticker): 주문 직전 시세 → {ticker, date, price, nav, nav_gap, lower_limit, upper_limit, halted}
 #     ETF/ETN 현재가(etf_inquire_price)로 현재가·NAV(장중이면 iNAV)·상하한가, 주식 현재가(inquire_price)로 거래정지
@@ -63,8 +64,16 @@ def parse_positions(holdings: pd.DataFrame) -> dict[str, int]:
 
 def parse_holdings(holdings: pd.DataFrame) -> dict[str, dict]:
     # ord_psbl_qty(주문 가능 수량)·evlu_amt(평가금액)는 KIS 문서 기준, 모의에서 확인 전
-    return {r["pdno"]: {"qty": _num(r["hldg_qty"]), "sellable": _num(r["ord_psbl_qty"]), "value": _num(r["evlu_amt"])}
-            for _, r in holdings.iterrows() if _num(r["hldg_qty"]) > 0}
+    # 공란을 0으로 읽으면 총자산이 줄어 과다 매도하거나 매도를 빠뜨린다 → 주문 계획을 만들기 전에 멈춘다
+    held = {}
+    for _, r in holdings.iterrows():
+        qty, value = _num(r["hldg_qty"]), _num(r["evlu_amt"])
+        if r["hldg_qty"] and qty == 0:
+            continue  # 당일 전량 매도
+        if qty <= 0 or value <= 0 or not r["ord_psbl_qty"]:
+            raise ValueError(f"{r['pdno']}: 잔고의 보유 수량·매도 가능 수량·평가금액에 공란이나 잘못된 값이 있음")
+        held[r["pdno"]] = {"qty": qty, "sellable": _num(r["ord_psbl_qty"]), "value": value}
+    return held
 
 
 def parse_order(output: pd.DataFrame) -> dict:
@@ -86,6 +95,7 @@ def parse_orders(rows: pd.DataFrame) -> list[dict]:
         "ticker": r["pdno"], "side": SIDE_NAME[r["sll_buy_dvsn_cd"]],
         "qty": _num(r["ord_qty"]), "filled_qty": _num(r["tot_ccld_qty"]), "filled_amt": _num(r["tot_ccld_amt"]),
         "remaining_qty": _num(r["rmn_qty"]), "cancelled_qty": _num(r["cncl_cfrm_qty"]),
+        "rejected_qty": _num(r.get("rjct_qty")),  # 거래소 거부 수량. KIS 문서 기준, 모의에서 확인 전이라 없으면 0
     } for _, r in rows.iterrows()]
 
 
