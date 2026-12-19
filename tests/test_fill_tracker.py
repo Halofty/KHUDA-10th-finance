@@ -197,6 +197,18 @@ def test_order_never_seen_is_cancelled_if_org_no_is_known(setup, org_no, kinds):
     assert broker.open_qty() == (0 if org_no else 10) and clock.now < DEADLINE
 
 
+def test_error_right_after_revise_cancels_the_new_order(setup):
+    class Broken(FakeBroker):
+        def fills(self, order_no):
+            if "revise" in self.calls:
+                raise KeyError("필드 이름")
+            return super().fills(order_no)
+    broker = Broken({"N1": [4]})
+    with pytest.raises(KeyError):
+        run(setup, broker)
+    assert all(o["qty"] == o["filled"] + o["closed"] for o in broker.orders.values())
+
+
 # --- settle: 주문 목록의 행을 직접 만들어 판단만 본다 (전체 흐름은 test_services)
 
 def row(order_no, orig="", qty=10, filled=0, left=0, cancelled=0):
@@ -266,3 +278,10 @@ def test_settle_on_a_later_day_records_fills_on_the_order_day(setup):
     assert run_settle(setup, broker, start=START + timedelta(days=7))[0]
     assert not broker.cancelled and broker.days == ["20261207"]
     assert [tuple(r) for r in setup[0].execute("SELECT quantity, filled_at FROM fills")] == [(4, START.isoformat())]
+
+
+def test_settle_follows_a_chain_of_unrecorded_requests(setup):
+    # 정정은 응답을 잃고 그 뒤의 취소는 기록하지 못한 경우: 원주문 → R1(정정) → C1(취소)
+    done, orders, _ = run_settle(setup, ListBroker(
+        row("N1", filled=4), row("R1", "N1", qty=6, filled=1, cancelled=5), row("C1", "R1", qty=5, cancelled=5)), pending="revise")
+    assert done and orders[1:] == [("revise", "accepted", "R1"), ("cancel", "accepted", "C1")] and recorded(setup) == 5

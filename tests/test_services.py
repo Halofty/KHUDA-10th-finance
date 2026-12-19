@@ -345,6 +345,28 @@ def test_order_is_cancelled_even_if_db_cannot_be_written(flow, monkeypatch):
         run = flow(fill=lambda n, qty: 5)
     assert run.reason == "INTERNAL_ERROR:OperationalError" and run.broker.open_qty() == 0
     assert flow("settle", broker=run.broker).status == "ok" and run.query("SELECT sum(quantity) FROM fills") == [(5,)]
+    assert run.query("SELECT kind, status, order_no FROM orders") == [  # 기록 없이 보낸 취소도 KIS 목록을 보고 채운다
+        ("new", "accepted", "N1"), ("cancel", "accepted", "N1-C")]
+
+
+def test_stop_inside_a_transaction_still_records_the_cancel(flow, monkeypatch):
+    def stop(broker, connection, *args):
+        connection.execute("BEGIN")
+        raise KeyboardInterrupt
+    with monkeypatch.context() as patched:
+        patched.setattr("khuda_quant.kis.services.fill_tracker._track", stop)
+        run = flow(fill=lambda n, qty: 5)
+    assert run.query("SELECT status, skip_reason FROM runs") == [("failed", "INTERRUPTED")]
+    assert run.query("SELECT kind, status FROM orders ORDER BY id") == [("new", "accepted"), ("cancel", "accepted")]
+
+
+def test_interrupted_revise_is_not_recorded_as_the_cancel_that_replaced_it(flow, monkeypatch):
+    with monkeypatch.context() as patched:
+        broken("revise", KeyboardInterrupt())(patched)
+        run = flow(fill=lambda n, qty: 5)
+    assert run.reason == "INTERRUPTED" and run.broker.open_qty() == 0
+    assert run.query("SELECT kind, status, order_no FROM orders ORDER BY id") == [
+        ("new", "accepted", "N1"), ("revise", "rejected", None), ("cancel", "accepted", "N1-C")]
 
 
 @pytest.fixture

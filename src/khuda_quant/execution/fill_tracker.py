@@ -19,7 +19,7 @@
 # - 반환: {complete, fills(new 주문의 체결, rebalance가 다시 기록해도 같은 값), filled_qty, filled_amt(정정 주문 포함 전체)}
 #   complete = 마지막 주문의 잔량이 0 (전량 체결 또는 취소 확정)이고, 정정 전 주문의 체결도 모두 조회해 기록함
 # - settle(broker, connection, plan_id, cancel): 끝나지 않은 계획 하나를 정리한다. 멈춘 직후와 다음 실행 시작 때 쓴다
-#   주문한 날의 주문 목록(find_orders)에서 ① 응답 없던 요청의 접수 여부를 정하고 ② 체결을 기록하고 ③ 남은 수량을 취소
+#   주문한 날의 주문 목록(find_orders)에서 ① 응답이 없거나 기록하지 못한 요청을 목록에 맞춰 기록하고 ② 체결을 기록하고 ③ 남은 수량을 취소
 #   접수 여부: 신규 = 종목·방향·수량이 같은 주문이 정확히 하나, 정정·취소 = 원주문번호가 우리 주문. 새로 주문하지는 않는다
 #   신규·정정은 요청 뒤 UNSEEN_SEC가 지나도 안 보여야 접수 안 됨으로 본다 (목록에 늦게 보일 수 있음)
 #   끝 = 마지막 주문의 체결 + 취소 = 주문 수량. 정정된 원주문은 잔량·취소가 모두 0으로 나와 잔량만 보면 새 주문을 놓친다
@@ -101,11 +101,12 @@ def track(broker, connection, plan_id, order_id, order_no, policy, deadline: dat
     try:
         return _track(broker, connection, plan_id, order_id, policy, deadline, orders, clock, sleep)
     except BaseException:
+        connection.rollback()  # 트랜잭션 도중에 멈췄으면 되돌린다. 열려 있으면 취소 요청을 기록할 수 없다
         if policy.get("on_unfilled") != "keep":
             with suppress(Exception):  # 취소도 실패하면 원래 오류를 올리고 settle에 맡긴다
                 try:
                     _request(connection, broker, plan_id, "cancel", orders[-1], clock(), None)
-                except Exception:  # DB에 기록할 수 없어도 취소는 보낸다
+                except Exception:  # DB에 기록할 수 없어도 취소는 보낸다. 기록은 settle이 KIS 목록을 보고 채운다
                     broker.cancel(orders[-1]["order_no"], orders[-1]["org_no"])
         raise
 
@@ -156,10 +157,11 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
             reply = _request(connection, broker, plan_id, "revise", current, clock(), policy.get("order_type", "best_limit"))
             if reply == "unknown":
                 return report(False)
+            if reply:
+                orders.append(reply)  # 아래에서 오류가 나도 긴급 취소가 새 주문을 향하도록 먼저 바꾼다
             status = poll(current)  # 정정 직전에 체결된 몫을 원주문에 기록
             if reply:
                 retries += 1
-                orders.append(reply)
                 continue
             if status is not None and status["remaining_qty"] == 0:
                 return report(True)  # 정정 거절: 그 사이 전량 체결
@@ -183,30 +185,41 @@ def _closed(row) -> bool:
     return row["remaining_qty"] == 0 and row["filled_qty"] + row["cancelled_qty"] >= row["qty"]
 
 
-def _resolve_request(connection, plan_id, quantity, rows, now, live) -> bool:
-    # 응답을 못 받은 요청(한 계획에 최대 1건)의 접수 여부를 주문 목록으로 정해 기록한다. 아직 정할 수 없으면 False
-    pending = connection.execute(
-        "SELECT id, kind, requested_at FROM orders WHERE plan_id=? AND status IN ('requested', 'unknown')", (plan_id,),
-    ).fetchone()
-    if pending is None:
+def _sync_requests(connection, plan_id, quantity, rows, at, live) -> bool:
+    # KIS 주문 목록에 맞춰 요청 기록을 정한다: 응답을 못 받은 요청(한 계획에 최대 1건)의 접수 여부,
+    # 그리고 기록하지 못하고 보낸 요청(DB 오류 때의 긴급 취소). 아직 정할 수 없으면 False
+    requests = connection.execute("SELECT id, kind, status, order_no, requested_at FROM orders WHERE plan_id=?", (plan_id,)).fetchall()
+    pending = next((r for r in requests if r["status"] in ("requested", "unknown")), None)
+    accepted = _accepted(connection, plan_id)
+    parent = accepted[-1][1] if accepted else ""
+    if not pending and not parent:
         return True
-    request_id, kind, requested_at = pending
-    known = [order_no for _, order_no in _accepted(connection, plan_id)]
-    parent = known[-1] if known else ""
+    known = {r["order_no"] for r in requests}
     found = [row for row in rows.values() if row["orig_order_no"] == parent and row["order_no"] not in known
              and (parent or row["qty"] == quantity)]
-    if len(found) > 1:
-        return False
-    if not found and live and kind != "cancel":
-        if now - datetime.fromisoformat(requested_at) < timedelta(seconds=UNSEEN_SEC):
-            return False
-        original = rows.get(parent)
-        if parent and (original is None or (original["remaining_qty"] == 0 and not _closed(original))):
-            return False  # 원주문이 정정된 흔적은 있는데 새 주문이 아직 안 보임
+    original = rows.get(parent)
+    if len(found) > 1 or (found and parent and (original is None or original["remaining_qty"] > 0)):
+        return False  # 어느 것인지 모르거나, 원주문에 아직 반영되지 않음
+    if not found:
+        if pending is None:
+            return True
+        if live and pending["kind"] != "cancel":
+            if at - datetime.fromisoformat(pending["requested_at"]) < timedelta(seconds=UNSEEN_SEC):
+                return False
+            if parent and (original is None or (original["remaining_qty"] == 0 and not _closed(original))):
+                return False  # 원주문이 정정된 흔적은 있는데 새 주문이 아직 안 보임
+        with db.transaction(connection):
+            db.record_order_response(connection, pending["id"], "rejected", responded_at=at)
+        return True
+    # 취소되면 원주문의 cancelled_qty가 늘고, 정정되면 0으로 남는다 (12/2 모의에서 확인)
+    kind = "new" if not parent else "cancel" if original["cancelled_qty"] else "revise"
     with db.transaction(connection):
-        db.record_order_response(connection, request_id, "accepted" if found else "rejected",
-                                 order_no=found[0]["order_no"] if found else None, responded_at=now)
-    return True
+        if pending and pending["kind"] != kind:  # 정정 도중 멈춰 긴급 취소가 대신 접수된 경우
+            db.record_order_response(connection, pending["id"], "rejected", responded_at=at)
+            pending = None
+        request_id = pending["id"] if pending else db.record_order_request(connection, plan_id, at, kind=kind)
+        db.record_order_response(connection, request_id, "accepted", order_no=found[0]["order_no"], responded_at=at)
+    return _sync_requests(connection, plan_id, quantity, rows, at, live)  # 새 주문에서 이어진 요청이 더 있을 수 있다
 
 
 def settle(broker, connection, plan_id, *, cancel, clock=lambda: datetime.now(KST), sleep=time.sleep) -> bool:
@@ -225,15 +238,15 @@ def settle(broker, connection, plan_id, *, cancel, clock=lambda: datetime.now(KS
         except KisError as error:
             logging.warning("주문 목록 조회 실패, 다음 주기에 다시 조회: %s", error)
             continue
-        now = clock()
-        live = now.date() == ordered.date()
-        if not _resolve_request(connection, plan_id, quantity, rows, now, live):
+        live = clock().date() == ordered.date()
+        at = clock() if live else ordered
+        if not _sync_requests(connection, plan_id, quantity, rows, at, live):
             continue
         orders = _accepted(connection, plan_id)
         if any(order_no not in rows for _, order_no in orders):
             continue
         for order_id, order_no in orders:
-            _save_new_fills(connection, order_id, order_no, rows[order_no], now if live else ordered)
+            _save_new_fills(connection, order_id, order_no, rows[order_no], at)
         left = [rows[order_no] for _, order_no in orders if rows[order_no]["remaining_qty"] > 0]
         if not live or not orders or (not left and _closed(rows[orders[-1][1]])):
             with db.transaction(connection):
@@ -243,6 +256,6 @@ def settle(broker, connection, plan_id, *, cancel, clock=lambda: datetime.now(KS
             if not cancels:
                 break
             cancels -= 1
-            _request(connection, broker, plan_id, "cancel", left[0], now, None)
+            _request(connection, broker, plan_id, "cancel", left[0], at, None)
     logging.warning("정리하지 못한 주문: %s %s", ticker, side)
     return False
