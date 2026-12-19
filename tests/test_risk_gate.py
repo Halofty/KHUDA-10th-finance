@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from khuda_quant.execution.risk_gate import check_order
+from khuda_quant.execution.risk_gate import check_order, nav_gap_reasons
 
 
 @pytest.fixture
@@ -104,3 +104,18 @@ def test_etf_gap_and_invalid_limit_are_blocked(case):
     case["quote"]["nav_gap"] = 0.001
     case["settings"]["execution"]["max_nav_gap"] = -0.1
     assert "NAV_LIMIT_INVALID" in check_order(**case)
+
+
+@pytest.mark.parametrize(("price", "reason"), [
+    (9949, "NAV_GAP_LIMIT"), (9950, None), (10050, None), (10051, "NAV_GAP_LIMIT"),
+])
+def test_nav_gap_uses_exact_price_difference_at_both_boundaries(price, reason):
+    nav = 10000
+    quote = {"price": price, "nav": nav, "nav_gap": price / nav - 1}
+    assert nav_gap_reasons(quote, {"max_nav_gap": "0.005"}) == ([reason] if reason else [])
+
+
+@pytest.mark.parametrize("nav", [None, 0, -1, "NaN", "Infinity"])
+def test_invalid_raw_nav_cannot_be_overridden_by_a_valid_gap(nav):
+    assert nav_gap_reasons({"price": 10000, "nav": nav, "nav_gap": 0},
+                           {"max_nav_gap": "0.005"}) == ["NAV_GAP_UNKNOWN"]
