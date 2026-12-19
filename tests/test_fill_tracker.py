@@ -26,7 +26,7 @@ class FakeBroker:
         o = self.orders[order_no]
         steps = self.script.get(order_no, [0])
         o["filled"] = max(o["filled"], min(steps.pop(0) if len(steps) > 1 else steps[0], o["qty"] - o["closed"]))
-        return {"order_no": order_no, "org_no": "91252", "ticker": "069500", "qty": o["qty"], "filled_qty": o["filled"], "filled_amt": o["filled"] * PRICE,
+        return {"order_no": order_no, "org_no": "91252", "ticker": "069500", "side": "buy", "qty": o["qty"], "filled_qty": o["filled"], "filled_amt": o["filled"] * PRICE,
                 "remaining_qty": o["qty"] - o["filled"] - o["closed"], "cancelled_qty": o["closed"], "rejected_qty": 0}
 
     def _close(self, op, order_no, new_no):
@@ -88,6 +88,15 @@ def test_fills_at_once(setup):
     report, kinds, _ = run(setup, FakeBroker({"N1": [10]}))
     assert report["complete"] and report["filled_qty"] == 10 and report["filled_amt"] == 100_000
     assert report["fills"][0]["fill_seq"] == "10" and kinds == [("new", "accepted")]
+
+
+@pytest.mark.parametrize("wrong", [{"ticker": "000001"}, {"side": "sell"}, {"order_date": "20261204"}, {"cancelled_qty": 1}])
+def test_contradictory_fill_is_not_taken_as_finished(setup, wrong):
+    # 전량 체결로 보여도 종목·방향·주문일이 다르거나 체결 + 취소가 주문 수량을 넘으면 다음 주문으로 넘어가지 않는다
+    class Wrong(FakeBroker):
+        def fills(self, order_no):
+            return {**super().fills(order_no), **wrong}
+    assert not run(setup, Wrong({"N1": [10]}), org_no="91252")[0]["complete"]
 
 
 def test_partial_then_revise_fills_rest(setup):

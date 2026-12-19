@@ -15,6 +15,7 @@
 #   (KIS 일별 체결 조회는 주문별 누적값만 준다. fill_seq = 누적 체결 수량이라 다시 조회해도 같은 행이 된다)
 # - 체결 조회가 실패하면 멈추지 않고 다음 주기에 다시 조회한다. 대기가 끝날 때까지 실패하면 마지막으로 본 상태로
 #   정정·취소를 정하고, 한 번도 못 봤으면 취소한다. org_no(주문 접수 때 받은 조직번호)가 있어야 취소할 수 있다
+#   응답의 종목·방향·주문일이 우리 주문과 다르면 조회 실패와 같이 다룬다 (기록하지 않고 다시 조회)
 # - 정정·취소는 db.record_order_request(kind=revise|cancel) → broker 호출 → record_order_response 순서
 #   응답이 없으면(KisUnknown) unknown으로 남기고 멈춘다 (재전송 금지) → 이어서 settle이 확인한다
 # - 예상 못 한 오류·Ctrl+C면 남은 수량 취소를 한 번 보내고 오류를 그대로 올린다 (keep이면 보내지 않음)
@@ -126,6 +127,7 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
            before_retry=None, may_send_retry=None, may_revise=None) -> dict:
     on_unfilled = policy.get("on_unfilled", "reprice")
     retries = 0
+    ticker, side = connection.execute("SELECT ticker, side FROM order_plans WHERE plan_id=?", (plan_id,)).fetchone()
 
     def poll(current):
         try:
@@ -134,6 +136,10 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
             logging.warning("체결 조회 실패, 다음 주기에 다시 조회: %s", type(error).__name__)
             return None
         if status is None:  # 접수 직후 아직 조회에 안 보일 수 있다
+            return None
+        today = f"{clock():%Y%m%d}"
+        if (status["ticker"], status["side"], status.get("order_date", today)) != (ticker, side, today):
+            logging.warning("체결 조회 응답이 우리 주문과 다름, 다음 주기에 다시 조회: %s", current["order_no"])
             return None
         current.update(org_no=status["org_no"], seen=status)
         _save_new_fills(connection, current["order_id"], current["order_no"], status, clock())
@@ -208,7 +214,7 @@ def _accepted(connection, plan_id) -> list[tuple[int, str]]:
 
 
 def _closed(row) -> bool:
-    return row["remaining_qty"] == 0 < row["qty"] <= row["filled_qty"] + row["cancelled_qty"] + row["rejected_qty"]
+    return row["remaining_qty"] == 0 < row["qty"] == row["filled_qty"] + row["cancelled_qty"] + row["rejected_qty"]
 
 
 def _placed_near(row, requested_at) -> bool:
