@@ -14,13 +14,22 @@
 # - 체결 조회가 실패하면 멈추지 않고 다음 주기에 다시 조회한다. 대기가 끝날 때까지 실패하면 마지막으로 본 상태로
 #   정정·취소를 정하고, 한 번도 못 봤으면 취소한다. org_no(주문 접수 때 받은 조직번호)가 있어야 취소할 수 있다
 # - 정정·취소는 db.record_order_request(kind=revise|cancel) → broker 호출 → record_order_response 순서
-#   응답이 없으면(KisUnknown) unknown으로 남기고 멈춘다 (재전송 금지, 복원은 3주차)
+#   응답이 없으면(KisUnknown) unknown으로 남기고 멈춘다 (재전송 금지) → 이어서 settle이 확인한다
+# - 예상 못 한 오류·Ctrl+C면 남은 수량 취소를 한 번 보내고 오류를 그대로 올린다 (keep이면 보내지 않음)
 # - 반환: {complete, fills(new 주문의 체결, rebalance가 다시 기록해도 같은 값), filled_qty, filled_amt(정정 주문 포함 전체)}
 #   complete = 마지막 주문의 잔량이 0 (전량 체결 또는 취소 확정)이고, 정정 전 주문의 체결도 모두 조회해 기록함
+# - settle(broker, connection, plan_id, cancel): 끝나지 않은 계획 하나를 정리한다. 멈춘 직후와 다음 실행 시작 때 쓴다
+#   주문한 날의 주문 목록(find_orders)에서 ① 응답이 없거나 기록하지 못한 요청을 목록에 맞춰 기록하고 ② 체결을 기록하고 ③ 남은 수량을 취소
+#   접수 여부: 신규 = 종목·방향·수량이 같은 주문이 정확히 하나, 정정·취소 = 원주문번호가 우리 주문. 새로 주문하지는 않는다
+#   신규·정정은 요청 뒤 UNSEEN_SEC가 지나도 안 보여야 접수 안 됨으로 본다 (목록에 늦게 보일 수 있음)
+#   끝 = 마지막 주문의 체결 + 취소 = 주문 수량. 정정된 원주문은 잔량·취소가 모두 0으로 나와 잔량만 보면 새 주문을 놓친다
+#   지난 날짜의 주문은 장 마감으로 효력이 끝났으므로 체결만 기록한다. 확인하지 못하면 False → 다음 실행이 막힌다
+# - ponytail: HTS로 낸 주문이 같은 종목·방향·수량이면 우리 주문과 구별하지 못한다. 문제가 되면 주문 시각까지 비교
 # - ponytail: 정정 전 잔고 재확인(recheck_before_retry)은 안 함. 잔량만 정정하므로 수량이 늘지 않는다
 import logging
 import time
-from datetime import datetime
+from contextlib import suppress
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from khuda_quant.kis.client import KisError, KisUnknown
@@ -29,6 +38,9 @@ from khuda_quant.store import db
 KST = ZoneInfo("Asia/Seoul")
 POLL_SEC = 10
 CANCEL_CONFIRM_POLLS = 6  # 취소 뒤 잔량 0을 확인할 때까지 조회 횟수
+SETTLE_SEC = 120  # settle이 확인을 계속하는 시간. 15:20 종가 동시호가 전에 끝나야 한다
+SETTLE_CANCELS = 3  # settle이 보내는 취소 횟수. 남은 수량이 없으면 거절될 뿐이라 여러 번 보내도 된다
+UNSEEN_SEC = 60  # 신규·정정 요청이 이만큼 지나도 주문 목록에 없으면 접수되지 않은 것으로 본다
 MAX_NAV_GAP = 0.005  # 전략팀 8-3: 현재가가 iNAV ±0.5% 밖이면 주문 안 함
 
 
@@ -86,6 +98,20 @@ def _request(connection, broker, plan_id, kind, current, now, order_type):
 def track(broker, connection, plan_id, order_id, order_no, policy, deadline: datetime,
           *, org_no=None, clock=lambda: datetime.now(KST), sleep=time.sleep) -> dict:
     orders = [{"order_id": order_id, "order_no": order_no, "org_no": org_no}]
+    try:
+        return _track(broker, connection, plan_id, order_id, policy, deadline, orders, clock, sleep)
+    except BaseException:
+        connection.rollback()  # 트랜잭션 도중에 멈췄으면 되돌린다. 열려 있으면 취소 요청을 기록할 수 없다
+        if policy.get("on_unfilled") != "keep":
+            with suppress(Exception):  # 취소도 실패하면 원래 오류를 올리고 settle에 맡긴다
+                try:
+                    _request(connection, broker, plan_id, "cancel", orders[-1], clock(), None)
+                except Exception:  # DB에 기록할 수 없어도 취소는 보낸다. 기록은 settle이 KIS 목록을 보고 채운다
+                    broker.cancel(orders[-1]["order_no"], orders[-1]["org_no"])
+        raise
+
+
+def _track(broker, connection, plan_id, order_id, policy, deadline, orders, clock, sleep) -> dict:
     on_unfilled = policy.get("on_unfilled", "reprice")
     retries = 0
 
@@ -131,10 +157,11 @@ def track(broker, connection, plan_id, order_id, order_no, policy, deadline: dat
             reply = _request(connection, broker, plan_id, "revise", current, clock(), policy.get("order_type", "best_limit"))
             if reply == "unknown":
                 return report(False)
+            if reply:
+                orders.append(reply)  # 아래에서 오류가 나도 긴급 취소가 새 주문을 향하도록 먼저 바꾼다
             status = poll(current)  # 정정 직전에 체결된 몫을 원주문에 기록
             if reply:
                 retries += 1
-                orders.append(reply)
                 continue
             if status is not None and status["remaining_qty"] == 0:
                 return report(True)  # 정정 거절: 그 사이 전량 체결
@@ -147,3 +174,88 @@ def track(broker, connection, plan_id, order_id, order_no, policy, deadline: dat
                 return report(True)
             sleep(POLL_SEC)
         return report(False)
+
+
+def _accepted(connection, plan_id) -> list[tuple[int, str]]:
+    return [tuple(row) for row in connection.execute(
+        "SELECT id, order_no FROM orders WHERE plan_id=? AND status='accepted' AND kind != 'cancel' ORDER BY id", (plan_id,))]
+
+
+def _closed(row) -> bool:
+    return row["remaining_qty"] == 0 and row["filled_qty"] + row["cancelled_qty"] >= row["qty"]
+
+
+def _sync_requests(connection, plan_id, quantity, rows, at, live) -> bool:
+    # KIS 주문 목록에 맞춰 요청 기록을 정한다: 응답을 못 받은 요청(한 계획에 최대 1건)의 접수 여부,
+    # 그리고 기록하지 못하고 보낸 요청(DB 오류 때의 긴급 취소). 아직 정할 수 없으면 False
+    requests = connection.execute("SELECT id, kind, status, order_no, requested_at FROM orders WHERE plan_id=?", (plan_id,)).fetchall()
+    pending = next((r for r in requests if r["status"] in ("requested", "unknown")), None)
+    accepted = _accepted(connection, plan_id)
+    parent = accepted[-1][1] if accepted else ""
+    if not pending and not parent:
+        return True
+    known = {r["order_no"] for r in requests}
+    found = [row for row in rows.values() if row["orig_order_no"] == parent and row["order_no"] not in known
+             and (parent or row["qty"] == quantity)]
+    original = rows.get(parent)
+    if len(found) > 1 or (found and parent and (original is None or original["remaining_qty"] > 0)):
+        return False  # 어느 것인지 모르거나, 원주문에 아직 반영되지 않음
+    if not found:
+        if pending is None:
+            return True
+        if live and pending["kind"] != "cancel":
+            if at - datetime.fromisoformat(pending["requested_at"]) < timedelta(seconds=UNSEEN_SEC):
+                return False
+            if parent and (original is None or (original["remaining_qty"] == 0 and not _closed(original))):
+                return False  # 원주문이 정정된 흔적은 있는데 새 주문이 아직 안 보임
+        with db.transaction(connection):
+            db.record_order_response(connection, pending["id"], "rejected", responded_at=at)
+        return True
+    # 취소되면 원주문의 cancelled_qty가 늘고, 정정되면 0으로 남는다 (12/2 모의에서 확인)
+    kind = "new" if not parent else "cancel" if original["cancelled_qty"] else "revise"
+    with db.transaction(connection):
+        if pending and pending["kind"] != kind:  # 정정 도중 멈춰 긴급 취소가 대신 접수된 경우
+            db.record_order_response(connection, pending["id"], "rejected", responded_at=at)
+            pending = None
+        request_id = pending["id"] if pending else db.record_order_request(connection, plan_id, at, kind=kind)
+        db.record_order_response(connection, request_id, "accepted", order_no=found[0]["order_no"], responded_at=at)
+    return _sync_requests(connection, plan_id, quantity, rows, at, live)  # 새 주문에서 이어진 요청이 더 있을 수 있다
+
+
+def settle(broker, connection, plan_id, *, cancel, clock=lambda: datetime.now(KST), sleep=time.sleep) -> bool:
+    ticker, side, quantity, requested_at = connection.execute(
+        "SELECT p.ticker, p.side, p.quantity, min(o.requested_at) FROM order_plans p JOIN orders o ON o.plan_id=p.plan_id "
+        "WHERE p.plan_id=?", (plan_id,),
+    ).fetchone()
+    ordered = datetime.fromisoformat(requested_at).astimezone(KST)
+    cancels = SETTLE_CANCELS if cancel else 0
+    until, wait = clock() + timedelta(seconds=SETTLE_SEC), 0
+    while clock() < until:
+        sleep(wait)
+        wait = POLL_SEC
+        try:
+            rows = {row["order_no"]: row for row in broker.find_orders(ticker, side, f"{ordered:%Y%m%d}")}
+        except KisError as error:
+            logging.warning("주문 목록 조회 실패, 다음 주기에 다시 조회: %s", error)
+            continue
+        live = clock().date() == ordered.date()
+        at = clock() if live else ordered
+        if not _sync_requests(connection, plan_id, quantity, rows, at, live):
+            continue
+        orders = _accepted(connection, plan_id)
+        if any(order_no not in rows for _, order_no in orders):
+            continue
+        for order_id, order_no in orders:
+            _save_new_fills(connection, order_id, order_no, rows[order_no], at)
+        left = [rows[order_no] for _, order_no in orders if rows[order_no]["remaining_qty"] > 0]
+        if not live or not orders or (not left and _closed(rows[orders[-1][1]])):
+            with db.transaction(connection):
+                db.finish_plan(connection, plan_id)
+            return True
+        if left:
+            if not cancels:
+                break
+            cancels -= 1
+            _request(connection, broker, plan_id, "cancel", left[0], at, None)
+    logging.warning("정리하지 못한 주문: %s %s", ticker, side)
+    return False

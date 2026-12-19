@@ -1,14 +1,17 @@
 # 리밸런싱 실행 [운용] — systemd timer가 실행, 백테스트는 돌리지 않음
 # - config/settings.yaml의 strategy(확정 전략)만 실행한다
-# - --env paper|live, --mode plan|trade (기본 plan), live + trade는 --confirm-live 필수
+# - --env paper|live, --mode plan|trade|settle (기본 plan), live + trade·settle은 --confirm-live 필수
+#   settle: 새 주문 없이 ①만 한다. 주문 시간이 지난 뒤에도 실행할 수 있다
 # - 실행 잠금: data/rebalance.lock을 flock으로 잡는다. 이미 잡혀 있으면 runs에 locked로 남기고 종료 (수동 실행 중복 방지)
 # - 흐름 (거래일·시간·chk_holiday 판단은 systemd ExecCondition = market_day가 먼저 한다):
 #   ① 이전 실행 상태와 미체결·unknown 주문 확인 → 먼저 정리 (정리 안 되면 중단 + 알림)
+#      KIS에서 접수·체결을 확인해 기록하고 남은 수량을 취소한다 (services.settle). plan 모드는 확인·기록만 하고 취소하지 않는다
 #   ② 시세 갱신(data/: 수집 → 검증 → 저장) → 확정 전략으로 목표 비중
 #   ③ 잔고 조회 → 주문 계획(store 기록) → 사전 점검
 #   ④ 매도 주문 → 체결 확인(fill_tracker)
 #   ⑤ 주문 가능 금액 재조회(inquire_psbl_order) → ⑥ 매수 재계산 → 사전 점검 → 매수 주문 → 체결 확인
 #   → 미체결 처리 → 사후 대조(reconcile) → SQLite 기록 → 알림
+#   ④~⑥에서 어떤 이유로든 멈추면(오류, Ctrl+C, SIGTERM) 끝내기 전에 ①과 같은 정리를 한다
 # - 처음 시작할 때(보유 0)도 같은 흐름으로 목표 비중만큼 매수한다
 # 2주차: 실행 순서·잠금·기록·사전 점검을 연결한다. 팀 모듈은 아래 Services 인터페이스로 받고,
 # 실제 연결은 khuda_quant.kis.services.KisServices가 한다. --input은 예시/검증용 계획이며 계좌에 접속하지 않는다.
@@ -21,8 +24,10 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 import errno
 import json
+import logging
 import os
 from pathlib import Path
+import signal
 from typing import Protocol
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -52,6 +57,7 @@ class Services(Protocol):
     def quote(self, ticker): ...
     def place(self, plan): ...
     def track(self, connection, plan_id, order_id, order_no, plan, policy): ...
+    def settle(self, connection, *, cancel): ...
     def reconcile(self, before, after, fills): ...
 
 
@@ -298,7 +304,7 @@ class _Run:
             if status == "rejected":
                 db.finish_plan(self.connection, plan["plan_id"])
         if status != "accepted":
-            # 자동 재전송하지 않는다. 접수 불명확 주문 복원은 3주차 범위다.
+            # 자동 재전송하지 않는다. 접수 여부는 멈추기 전에 settle이 KIS에서 확인한다.
             raise StopRun("ORDER_UNKNOWN" if status == "unknown" else "ORDER_REJECTED", "failed")
         self.notifier.send("order", f'{plan["ticker"]} {plan["side"]} 요청 접수')
         report = self.services.track(self.connection, plan["plan_id"], order_id, order_no, dict(plan), self.settings["execution"])
@@ -330,9 +336,26 @@ class _Run:
             self.notifier.send("mismatch", f"잔고 불일치 {len(differences)}건 확인 필요")
             raise StopRun("BALANCE_MISMATCH", "failed")
 
-    def execute(self, mode):
+    def settle(self, *, cancel):
+        """끝나지 않은 주문을 KIS에서 확인해 기록하고, cancel이면 남은 수량을 취소한다. 모두 끝났으면 True."""
+        if not db.has_unresolved_orders(self.connection):
+            return True
+        policy = self.settings.get("execution") or {}
+        try:
+            self.services.settle(self.connection, cancel=cancel and policy.get("on_unfilled") != "keep")
+        except (Exception, KeyboardInterrupt) as exc:
+            # 정리에 실패해도 원래 멈춘 사유를 남긴다. 미확정 기록은 그대로라 다음 실행이 막힌다.
+            logging.warning("미완료 주문 정리 실패: %s", type(exc).__name__)
         if db.has_unresolved_orders(self.connection):
-            raise StopRun("UNRESOLVED_ORDERS")
+            return False
+        self.notifier.send("order", "미완료 주문 정리 완료 (KIS에 남은 수량 없음)")
+        return True
+
+    def execute(self, mode):
+        if not self.settle(cancel=mode != "plan"):
+            raise StopRun("UNRESOLVED_ORDERS", "failed" if mode == "settle" else "skipped")
+        if mode == "settle":
+            return
         if mode == "trade":
             _check_window(self.settings, self.now(), self.day)
             if os.path.lexists(self.stop_path):
@@ -377,9 +400,9 @@ class _Run:
                 raise StopRun("BUY_GATE_BLOCKED", "failed")
             for plan in buys:
                 self.submit(plan)
-        except StopRun:
-            # 취소까지 확정된 주문은 잔고를 대조한다. 미확정 요청은 3주차 복원 대상으로 남긴다.
-            if not db.has_unresolved_orders(self.connection):
+        except BaseException as exc:
+            # 어떤 이유로 멈추든 남은 주문부터 정리한다. 모두 확정됐으면 잔고를 대조한다.
+            if self.settle(cancel=True) and isinstance(exc, StopRun):
                 self.reconcile(before)
             raise
         self.reconcile(before)
@@ -387,9 +410,9 @@ class _Run:
 
 def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="paper", mode="plan",
                   confirm_live=False, execution_date=None, clock=kst_now, notifier=None) -> RunResult:
-    if env not in KIS_ENV or mode not in ("plan", "trade"):
+    if env not in KIS_ENV or mode not in ("plan", "trade", "settle"):
         raise ValueError("env 또는 mode가 잘못됐습니다")
-    if env == "live" and mode == "trade" and not confirm_live:
+    if env == "live" and mode != "plan" and not confirm_live:
         raise ValueError("실전 주문에는 --confirm-live가 필요합니다")
     if not isinstance(settings, Mapping):
         raise ValueError("운용 설정이 필요합니다")
@@ -407,8 +430,8 @@ def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="pap
             if not is_trading_day(day):
                 raise StopRun("NON_TRADING_DAY")
             methods = ["refresh_prices", "target_weights", "account", "order_plans"]
-            if mode == "trade":
-                methods += ["quote", "place", "track", "reconcile"]
+            if mode != "plan":
+                methods += ["quote", "place", "track", "settle", "reconcile"]
                 if getattr(services, "broker_env", None) != KIS_ENV[env]:
                     raise StopRun("BROKER_ENV_MISMATCH", "failed")
             if any(not callable(getattr(services, name, None)) for name in methods):
@@ -421,9 +444,12 @@ def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="pap
         except Exception as exc:
             # 외부 예외의 원문은 키·계좌번호가 섞일 수 있어 DB와 알림에 복사하지 않는다.
             status, reason = "failed", f"INTERNAL_ERROR:{type(exc).__name__}"
-        db.finish_run(connection, run_id, status, run.now(), reason)
-        if status != "ok":
-            notifier.send("error" if status == "failed" else "skip", reason)
+        try:
+            connection.rollback()  # 트랜잭션 도중에 멈췄으면 되돌린다
+            db.finish_run(connection, run_id, status, run.now(), reason)
+        finally:  # DB에 쓸 수 없어도 알림은 보낸다
+            if status != "ok":
+                notifier.send("error" if status == "failed" else "skip", reason)
         return RunResult(run_id, status, reason)
 
 
@@ -449,13 +475,13 @@ class OfflinePlan:
 def main(argv=None, *, services=None):
     parser = argparse.ArgumentParser(description="리밸런싱 계획 및 운영 흐름")
     parser.add_argument("--env", choices=KIS_ENV, default="paper")
-    parser.add_argument("--mode", choices=("plan", "trade"), default="plan")
+    parser.add_argument("--mode", choices=("plan", "trade", "settle"), default="plan")
     parser.add_argument("--confirm-live", action="store_true")
     parser.add_argument("--settings", type=Path, default=ROOT / "config" / "settings.yaml")
     parser.add_argument("--input", type=Path, help="계좌 접속 없는 계획 검증용 JSON")
     parser.add_argument("--db", type=Path, help="SQLite 저장 위치")
     args = parser.parse_args(argv)
-    if args.env == "live" and args.mode == "trade" and not args.confirm_live:
+    if args.env == "live" and args.mode != "plan" and not args.confirm_live:
         parser.error("실전 주문에는 --confirm-live가 필요합니다")
     if args.input and args.mode != "plan":
         parser.error("--input은 plan 모드에서만 사용할 수 있습니다")
@@ -493,4 +519,5 @@ def main(argv=None, *, services=None):
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)  # systemd의 종료 신호도 Ctrl+C처럼 정리하고 끝낸다
     raise SystemExit(main())

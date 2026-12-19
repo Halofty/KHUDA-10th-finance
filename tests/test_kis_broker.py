@@ -1,7 +1,10 @@
 """잔고 조회 응답(output1)을 {종목코드: 보유 수량}으로 바꾸는지 검증한다 (네트워크 호출 없음)."""
 
+from types import SimpleNamespace
+
 import pandas as pd
 
+from khuda_quant.kis import kis_broker
 from khuda_quant.kis.kis_broker import parse_holdings, parse_order, parse_orders, parse_positions, parse_quote
 
 
@@ -41,6 +44,16 @@ def test_partial_fill_then_cancel_rows():
                         "side": "buy", "qty": 10, "filled_qty": 4, "filled_amt": 140000,
                         "remaining_qty": 0, "cancelled_qty": 6}
     assert cancel["orig_order_no"] == "0000117057"
+
+
+def test_find_orders_asks_for_the_given_day(monkeypatch):
+    asked = []
+    monkeypatch.setattr(kis_broker.client, "call", lambda fn, **kwargs: asked.append(kwargs) or (pd.DataFrame(), None))
+    broker = object.__new__(kis_broker.KisBroker)  # 인증 없이 조회 인자만 본다
+    broker.env, broker.trenv, broker._inquire_daily_ccld = "demo", SimpleNamespace(my_acct="", my_prod=""), None
+    assert broker.find_orders("069500", "buy", "20261214") == []
+    broker.find_orders("069500", "buy")
+    assert [(a["inqr_strt_dt"], a["inqr_end_dt"]) for a in asked] == [("20261214",) * 2, (kis_broker.today(),) * 2]
 
 
 def test_no_orders_today():

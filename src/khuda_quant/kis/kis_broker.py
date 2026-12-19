@@ -14,7 +14,7 @@
 #     order_type: best_limit(최유리지정가, 전략팀 결정) | market(시장가). 둘 다 단가 "0"
 #     KisUnknown이면 접수됐을 수 있음 → 호출자가 unknown으로 기록하고 find_orders로 확인 (재전송 금지)
 # - fills(order_no): 당일 주문 한 건의 상태 → {주문·체결·잔량·취소 수량, 체결 금액}. 아직 안 보이면 None
-# - find_orders(ticker, side): 당일 그 종목·매매구분의 주문 전부 (unknown 주문 찾기용)
+# - find_orders(ticker, side, day): 그 날짜(YYYYMMDD, 기본 당일)의 그 종목·매매구분 주문 전부 (fill_tracker.settle이 쓴다)
 # - quote(ticker): 주문 직전 시세 → {ticker, date, price, nav, nav_gap, lower_limit, upper_limit, halted}
 #     ETF/ETN 현재가(etf_inquire_price)로 현재가·NAV(장중이면 iNAV)·상하한가, 주식 현재가(inquire_price)로 거래정지
 #     nav_gap = 현재가 / NAV - 1. ±0.5% 넘으면 주문 안 함(전략팀 8-3)은 risk_gate가 판단
@@ -150,20 +150,21 @@ class KisBroker:
         )
         return parse_order(output)
 
-    def _orders_today(self, **narrow) -> list[dict]:
+    def _orders(self, day=None, **narrow) -> list[dict]:
+        day = day or today()
         rows, _ = client.call(
             self._inquire_daily_ccld, **self._account(), pd_dv="inner",
-            inqr_strt_dt=today(), inqr_end_dt=today(),
+            inqr_strt_dt=day, inqr_end_dt=day,
             ccld_dvsn="00", inqr_dvsn="00", inqr_dvsn_3="00", **narrow,  # 전체·역순·전체
         )
         return parse_orders(rows)
 
     def fills(self, order_no: str) -> dict | None:
-        found = [o for o in self._orders_today(sll_buy_dvsn_cd="00", odno=order_no) if o["order_no"] == order_no]
+        found = [o for o in self._orders(sll_buy_dvsn_cd="00", odno=order_no) if o["order_no"] == order_no]
         return found[0] if found else None
 
-    def find_orders(self, ticker: str, side: str) -> list[dict]:
-        return self._orders_today(sll_buy_dvsn_cd=SIDE_CODE[side], pdno=ticker)
+    def find_orders(self, ticker: str, side: str, day: str | None = None) -> list[dict]:
+        return self._orders(day, sll_buy_dvsn_cd=SIDE_CODE[side], pdno=ticker)
 
     def _revise_or_cancel(self, order_no: str, org_no: str, code: str, ord_dvsn: str) -> dict:
         output = client.call(

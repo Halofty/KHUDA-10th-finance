@@ -11,6 +11,7 @@
 # - place: KisError(거절) → rejected, KisUnknown(응답 없음) → unknown
 #     구분하지 않으면 확실한 거절도 unknown으로 남아 다음 실행이 UNRESOLVED_ORDERS로 막힌다
 # - track: fill_tracker에 broker와 마감 시각(order_window 끝), 주문 접수 때 받은 조직번호(취소에 필요)를 붙여 넘긴다
+# - settle: 끝나지 않은(sent) 계획마다 fill_tracker.settle로 접수·체결을 확인하고 남은 수량을 취소한다
 # - reconcile: 실행 전 잔고 ± 이번 체결 = 예상 수량, 실제 잔고와 비교
 
 import logging
@@ -113,6 +114,10 @@ class KisServices:
         deadline = datetime.combine(self.clock().date(), end, KST)
         return fill_tracker.track(self.broker, connection, plan_id, order_id, order_no, policy, deadline,
                                   org_no=self.org_nos.get(order_no), clock=self.clock, sleep=self.sleep)
+
+    def settle(self, connection, *, cancel):
+        for (plan_id,) in connection.execute("SELECT plan_id FROM order_plans WHERE status='sent'").fetchall():
+            fill_tracker.settle(self.broker, connection, plan_id, cancel=cancel, clock=self.clock, sleep=self.sleep)
 
     def reconcile(self, before, after, fills):
         expected = Counter(before["positions"])
