@@ -136,8 +136,8 @@ uv run python -m pytest -q
 ```
 
 운용 흐름에 연결할 팀 모듈의 인터페이스와 미확정 설정은 `docs/progress.md`의 26.11.28. 기록을 참고한다.
-`--input` 없이 실행하면 `kis/services.py`가 실제 시세·전략·KIS 계좌를 연결한다. `settings.yaml`에 `strategy`(`name`, `tickers`)와 주문 한도가 있어야 한다.
-실행이 도중에 멈춰 주문이 남았으면 `--mode settle`로 정리한다. 새 주문은 내지 않고 남은 수량만 취소한다.
+`--input` 없이 plan 또는 trade를 실행하면 `kis/services.py`가 실제 시세·전략·KIS 계좌를 연결한다. `settings.yaml`에 `strategy`(`name`, `tickers`)와 주문 한도가 있어야 한다.
+실행이 도중에 멈춰 주문이 남았으면 `--mode settle`로 정리한다. 기존 주문과 잔고 기록을 확인하고 체결 정책대로 잔량을 취소한다. 정리할 주문·대조와 이전 중단 기록이 없으면 KIS 접속과 알림 없이 종료한다.
 
 ## 3주차 운영 기능 확인
 
@@ -155,12 +155,14 @@ uv run --env-file .env python -m khuda_quant.reporting.notifier --check-slack
 ```
 
 Linux 서버에서 `uv sync`, `.env`와 모의 운용 설정을 준비한 뒤 사용자 systemd에 예약 실행을 설치한다.
-기본 예약은 15:00 모의 plan과 평일 15:40 일일 점검이며 ExecCondition은 거래일 및 KIS 개장일을 대조하여 건너뜀을 DB에 기록한다.
+기본 예약은 그 주 첫 거래일 15:00 모의 plan, 평일 15:16 미완료 주문 정리 및 15:40 일일 점검이다. ExecCondition은 plan과 일일 점검의 거래일 및 KIS 개장일을 대조하여 건너뜀을 DB에 기록한다.
+리밸런싱 service 실패 시 OnFailure가 주문 정리 service를 실행한다. 두 service의 환경·설정·DB는 동일해야 하며, 기본값을 변경할 때 함께 맞춘다. 오류·건너뜀 알림에는 DB에 남은 미확인 수량과 마지막 확인 주문번호가 포함된다. 종료되지 않은 이전 실행은 잠금을 얻은 다음 실행에서 failed로 기록하고 알린다.
 
 ```bash
 bash deploy/systemd/install.sh
-systemctl --user list-timers rebalance.timer daily.timer
+systemctl --user list-timers rebalance.timer rebalance-settle.timer daily.timer
 journalctl --user -u rebalance.service -n 30
+journalctl --user -u rebalance-settle.service -n 30
 ```
 
 로그아웃 후 실행 및 재부팅 검증, 최종 전략·한도와 실전 전환은 팀의 후속 확인 범위다.
@@ -169,4 +171,4 @@ journalctl --user -u rebalance.service -n 30
 ## 아직 구현하지 않은 것
 
 단계별 구현 현황과 남은 일은 `docs/flow-check.md`에 정리한다. KIS 모의 계좌에서 전체 흐름·개장일 대조·재시작 장애를 재현하고,
-실제 알림 수신과 Linux 서버 설치·재부팅을 검증해야 한다. 남은 주문 정리의 예약 실행, 확정 전략·운용 한도 및 실전 전환은 후속 작업이다.
+실제 알림 수신과 Linux 서버 설치·강제 종료 후 자동 정리·재부팅을 검증해야 한다. 확정 전략·운용 한도 및 실전 전환은 후속 작업이다.
