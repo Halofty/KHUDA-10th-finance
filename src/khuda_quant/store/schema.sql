@@ -1,4 +1,4 @@
--- 1주차 운영 상태 스키마. 날짜는 ISO 날짜, 시각은 시간대를 포함한 ISO 문자열로 저장한다.
+-- 운영 상태 스키마. 날짜는 ISO 날짜, 시각은 시간대를 포함한 ISO 문자열로 저장한다.
 -- ticker는 앞자리 0을 보존하는 TEXT, 수량은 정수 주, 금액은 원 단위다.
 -- 한 DB는 한 계좌·한 환경에 사용한다. 모의/실전은 별도 DB 파일로 구분한다.
 -- PRIMARY KEY는 행을 구별하는 값, REFERENCES/FOREIGN KEY는 다른 테이블과의 연결이다.
@@ -102,6 +102,13 @@ CREATE TABLE IF NOT EXISTS reconciliations (
     resolved_note TEXT,
     -- 해결 처리 시 어떤 이유로 해결됐는지 설명을 필수로 남긴다.
     CHECK (status != 'resolved' OR length(trim(coalesce(resolved_note, ''))) > 0)
+);
+
+-- 거래일마다 KIS 개장일 조회 성공 결과를 보존해 두 예약 작업이 함께 재사용한다.
+CREATE TABLE IF NOT EXISTS market_day_checks (
+    day TEXT PRIMARY KEY NOT NULL,
+    is_open INTEGER NOT NULL CHECK (is_open IN (0, 1)),
+    checked_at TEXT NOT NULL
 );
 
 -- 미완료 주문이나 실행별 미해결 대조 결과를 찾는 조회를 빠르게 하기 위한 인덱스다.
