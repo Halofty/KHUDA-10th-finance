@@ -64,6 +64,33 @@ def test_c5_import():
     assert fetch_krx_inputs.KrxFetcher is KrxFetcher
 
 
+def test_turnover_sessions_are_cut_off_at_signal_date():
+    from khuda_quant.data.krx_fetchers import verify_turnover
+    bars = pd.DataFrame({"traded_value": [100, 1000]},
+                        index=pd.to_datetime(["2026-10-23", "2026-10-26"]))
+    assert verify_turnover(bars, ["2026-10-23"], 500, "mean", as_of="2026-10-23") == (100, False)
+    with pytest.raises(ValueError, match="기준일"):
+        verify_turnover(bars, ["2026-10-23", "2026-10-26"], 500, "mean", as_of="2026-10-23")
+
+
+def test_daily_baseline_preserves_partial_trade_after_plan(tmp_path):
+    with closing(db.connect(tmp_path / "baseline.sqlite3")) as con:
+        with db.transaction(con):
+            db.start_run(con, "trade", NOW)
+            db.save_snapshot(con, "trade", NOW,
+                             {"positions": {A: 3}, "cash_available": 1000, "market_values": {A: 300}})
+            plan_id = db.save_plan(con, "trade", {"ticker": A, "side": "buy", "quantity": 2})
+            order_id = db.record_order_request(con, plan_id, NOW)
+            db.record_order_response(con, order_id, "accepted", order_no="N1")
+            db.record_cumulative_fill(con, order_id, "N1", 1, 100, NOW)
+            db.finish_run(con, "trade", "failed", NOW, "PARTIAL_FILL")
+            db.start_run(con, "plan-only", NOW)
+            db.save_snapshot(con, "plan-only", NOW,
+                             {"positions": {A: 2}, "cash_available": 1000, "market_values": {A: 200}})
+            db.finish_run(con, "plan-only", "skipped", NOW, "PLAN_GATE_BLOCKED")
+        assert daily.expected_positions(con) == {A: 4}
+
+
 class Clock(datetime):
     @classmethod
     def now(cls, tz=None):
