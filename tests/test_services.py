@@ -233,6 +233,32 @@ def test_unfilled_order_is_cancelled_at_order_window_end(flow):
     assert run.elapsed <= timedelta(minutes=5, seconds=10)
 
 
+@pytest.mark.parametrize("stop,limit,start,kinds", [
+    (True, 30, MONDAY, ["new", "cancel"]),
+    (False, 2, MONDAY, ["new", "revise", "cancel"]),
+    (False, 30, MONDAY.replace(minute=6, second=55), ["new", "cancel"]),  # 조회하는 동안 15:10이 지난다
+], ids=["stop", "daily-limit", "deadline"])
+def test_revise_is_checked_again_right_before_sending(flow, monkeypatch, tmp_path, stop, limit, start, kinds):
+    quote, track = KisDouble.quote, KisServices.track
+
+    def slow_quote(self, ticker):  # 정정 직전의 시세 조회에 20초(KIS 2회 × 시간 제한 10초)가 걸린다
+        if self.orders:
+            self.sleep(20)
+            if stop:
+                (tmp_path / "STOP").touch()
+        return quote(self, ticker)
+
+    def track_with_sleep(self, *args):
+        self.broker.sleep = self.sleep
+        return track(self, *args)
+    monkeypatch.setattr(KisDouble, "quote", slow_quote)
+    monkeypatch.setattr(KisServices, "track", track_with_sleep)
+    monkeypatch.setitem(SETTINGS, "max_daily_orders", limit)
+    run = flow(start=start, fill=lambda n, qty: 0)
+    assert [kind for (kind,) in run.query("SELECT kind FROM orders ORDER BY id")] == kinds
+    assert run.reason == "ORDER_NOT_FULLY_FILLED" and run.broker.open_qty() == 0
+
+
 def test_one_failed_fill_query_does_not_stop_the_run(flow, monkeypatch):
     fills, failed = KisDouble.fills, []
 

@@ -71,7 +71,7 @@ class SampleServices:
             raise TimeoutError("SYNTHETIC-PRIVATE-DATA")
         return {"status": "accepted", "order_no": f'SAMPLE-{plan["ticker"]}'}
 
-    def track(self, connection, plan_id, order_id, order_no, plan, policy):
+    def track(self, connection, plan_id, order_id, order_no, plan, policy, may_revise):
         self.trace.append(("track", plan["side"]))
         quantity, ticker, price = plan["quantity"], plan["ticker"], plan["limit_price"]
         if self.partial or self.unfinished:

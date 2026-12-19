@@ -79,7 +79,7 @@ def setup(tmp_path):
 def run(setup, broker, policy=POLICY, start=START, org_no=None):
     connection, plan_id, order_id = setup
     clock = Clock(start)
-    report = track(broker, connection, plan_id, order_id, "N1", policy, DEADLINE, org_no=org_no, clock=clock, sleep=clock.sleep)
+    report = track(broker, connection, plan_id, order_id, "N1", policy, DEADLINE, may_revise=lambda: True, org_no=org_no, clock=clock, sleep=clock.sleep)
     kinds = [tuple(r) for r in connection.execute("SELECT kind, status FROM orders ORDER BY id")]
     return report, kinds, clock
 

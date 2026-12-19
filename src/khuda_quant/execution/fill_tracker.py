@@ -4,11 +4,13 @@
 #   정정을 쓰는 이유: store는 계획 하나에 new 주문을 한 번만 허용하고, 다시 낸 주문은 revise로 기록한다
 # - 정정 직전마다 broker.quote로 다시 확인: 거래정지이거나 iNAV 괴리가 ±max_nav_gap(0.5%) 밖이거나 조회 실패면
 #   정정하지 않고 취소 (2026-11-30 결정: 재주문마다 확인. 매도에도 적용할지는 미정이라 임시로 매도·매수 모두)
+# - 정정도 새 주문이므로 보내기 직전에 may_revise(STOP 파일, 하루 주문 한도)와 마감 시각을 다시 본다. 걸리면 취소한다
+#   취소는 남은 수량을 없애는 일이라 STOP이나 한도와 상관없이 보낸다
 # - deadline(15:10)이 지나면 더 정정하지 않고 취소한다. 15:20 종가 동시호가에 걸리지 않게
 # - on_unfilled: reprice(정정, 기본) | cancel(정정 없이 바로 취소) | keep(잔량 그대로 두고 끝)
 #
 # 구조
-# - track(broker, connection, plan_id, order_id, order_no, policy, deadline): rebalance가 new 주문 접수 뒤 부른다
+# - track(broker, connection, plan_id, order_id, order_no, policy, deadline, may_revise): rebalance가 new 주문 접수 뒤 부른다
 #   POLL_SEC마다 broker.fills(주문번호)로 누적 체결 수량·금액을 보고, DB에 기록된 합과의 차이를 체결 한 건으로 저장
 #   (KIS 일별 체결 조회는 주문별 누적값만 준다. fill_seq = 누적 체결 수량이라 다시 조회해도 같은 행이 된다)
 # - 체결 조회가 실패하면 멈추지 않고 다음 주기에 다시 조회한다. 대기가 끝날 때까지 실패하면 마지막으로 본 상태로
@@ -96,10 +98,10 @@ def _request(connection, broker, plan_id, kind, current, now, order_type):
 
 
 def track(broker, connection, plan_id, order_id, order_no, policy, deadline: datetime,
-          *, org_no=None, clock=lambda: datetime.now(KST), sleep=time.sleep) -> dict:
+          *, may_revise, org_no=None, clock=lambda: datetime.now(KST), sleep=time.sleep) -> dict:
     orders = [{"order_id": order_id, "order_no": order_no, "org_no": org_no}]
     try:
-        return _track(broker, connection, plan_id, order_id, policy, deadline, orders, clock, sleep)
+        return _track(broker, connection, plan_id, order_id, policy, deadline, orders, may_revise, clock, sleep)
     except BaseException:
         connection.rollback()  # 트랜잭션 도중에 멈췄으면 되돌린다. 열려 있으면 취소 요청을 기록할 수 없다
         if policy.get("on_unfilled") != "keep":
@@ -111,7 +113,7 @@ def track(broker, connection, plan_id, order_id, order_no, policy, deadline: dat
         raise
 
 
-def _track(broker, connection, plan_id, order_id, policy, deadline, orders, clock, sleep) -> dict:
+def _track(broker, connection, plan_id, order_id, policy, deadline, orders, may_revise, clock, sleep) -> dict:
     on_unfilled = policy.get("on_unfilled", "reprice")
     retries = 0
 
@@ -153,7 +155,7 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
             return report(False)
 
         if (status is not None and on_unfilled == "reprice" and retries < policy["max_retries"] and clock() < deadline
-                and _quote_ok(broker, status["ticker"], policy)):
+                and _quote_ok(broker, status["ticker"], policy) and may_revise() and clock() < deadline):  # 시세 조회가 늦어질 수 있다
             reply = _request(connection, broker, plan_id, "revise", current, clock(), policy.get("order_type", "best_limit"))
             if reply == "unknown":
                 return report(False)
