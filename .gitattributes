@@ -1,0 +1,4 @@
+# Linux에서 직접 실행하거나 systemd가 읽는 파일은 Windows 체크아웃에서도 LF를 유지한다.
+deploy/systemd/*.sh text eol=lf
+deploy/systemd/*.service text eol=lf
+deploy/systemd/*.timer text eol=lf
