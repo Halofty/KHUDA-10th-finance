@@ -608,6 +608,24 @@ def test_best_limit_policy_is_accepted(flow):
     assert run.status == "ok" and set(run.broker.order_types) == {"best_limit"}
 
 
+@pytest.mark.parametrize("blocked_ticker", WINNERS)
+def test_buy_checks_available_cash_for_the_order_ticker(flow, monkeypatch, blocked_ticker):
+    seen = []
+
+    def cash_available(self, ticker):
+        seen.append(ticker)
+        return 0 if ticker == blocked_ticker else self.cash
+
+    monkeypatch.setattr(KisDouble, "cash_available", cash_available)
+    run = flow()
+    assert (run.status, run.reason) == ("failed", "ORDER_GATE_BLOCKED")
+    assert blocked_ticker in seen
+    assert "INSUFFICIENT_CASH" in gate_results(run)[blocked_ticker]
+    bought = {order["ticker"] for order in run.broker.orders.values() if order["side"] == "buy"}
+    assert blocked_ticker not in bought
+    assert bought == (set() if blocked_ticker == WINNERS[0] else {WINNERS[0]})
+
+
 def test_first_order_is_blocked_when_price_is_far_from_nav(flow):
     run = flow(nav_gap=0.01)
     assert run.reason == "PLAN_GATE_BLOCKED" and not run.broker.orders
