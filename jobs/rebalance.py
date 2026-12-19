@@ -5,7 +5,7 @@
 # - 실행 잠금: data/rebalance.lock을 flock으로 잡는다. 이미 잡혀 있으면 runs에 locked로 남기고 종료 (수동 실행 중복 방지)
 # - 흐름 (거래일·시간·chk_holiday 판단은 systemd ExecCondition = market_day가 먼저 한다):
 #   ① 이전 실행 상태와 미체결·unknown 주문 확인 → 먼저 정리 (정리 안 되면 중단 + 알림)
-#      KIS에서 접수·체결을 확인해 기록하고 남은 수량을 취소한다 (services.settle). plan 모드는 확인·기록만 하고 취소하지 않는다
+#      재시작 trade에서는 주문·체결 복원과 잔고 대조를 먼저 수행한다. settle은 남은 수량을 취소하며 plan은 조회만 한다
 #   ② 시세 갱신(data/: 수집 → 검증 → 저장) → 확정 전략으로 목표 비중
 #   ③ 잔고 조회 → 주문 계획(store 기록) → 사전 점검
 #   ④ 매도 주문 → 체결 확인(fill_tracker)
@@ -15,14 +15,15 @@
 # - 처음 시작할 때(보유 0)도 같은 흐름으로 목표 비중만큼 매수한다
 # 2주차: 실행 순서·잠금·기록·사전 점검을 연결한다. 팀 모듈은 아래 Services 인터페이스로 받고,
 # 실제 연결은 khuda_quant.kis.services.KisServices가 한다. --input은 예시/검증용 계획이며 계좌에 접속하지 않는다.
+# 3주차: 정정 체결을 계획 단위로 합산하고, 잔량 종료가 확정된 미체결은 후속 계획을 재점검한다.
 
 import argparse
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import dataclass
-from datetime import date, datetime, time
-import errno
+from datetime import date, datetime
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import json
 import logging
 import os
@@ -35,9 +36,10 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from khuda_quant.execution.risk_gate import check_order, estimated_amount, integer, money, valid_ticker
-from khuda_quant.market_day import is_trading_day
+from khuda_quant.market_day import is_trading_day, parse_order_window
 from khuda_quant.reporting.notifier import Notifier
 from khuda_quant.store import db
+from khuda_quant.store.locking import execution_lock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +60,7 @@ class Services(Protocol):
     def place(self, plan): ...
     def track(self, connection, plan_id, order_id, order_no, plan, policy, may_revise): ...
     def settle(self, connection, *, cancel): ...
+    def recover(self, connection): ...
     def reconcile(self, before, after, fills): ...
 
 
@@ -83,35 +86,6 @@ def _local_now(clock):
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("시간대가 있는 시각을 사용하세요")
     return value.astimezone(KST)
-
-
-@contextmanager
-def execution_lock(path):
-    """Linux flock, Windows 파일 잠금으로 두 번째 실행을 기다리지 않고 거부한다."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as handle:
-        handle.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            lock = lambda: msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            unlock = lambda: msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            lock = lambda: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            unlock = lambda: fcntl.flock(handle, fcntl.LOCK_UN)
-        try:
-            lock()
-        except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                raise
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            handle.seek(0)
-            unlock()  # 파일은 남겨 두고 OS 잠금만 해제한다. 종료 시에도 OS가 잠금을 풀어 준다.
 
 
 def _rows(table):
@@ -152,7 +126,15 @@ def _targets(table, execution_date, settings):
                 or len({r["as_of"] for r in rows}) != 1
                 or len({r["strategy_version"] for r in rows}) != 1):
             raise ValueError
-        version = (settings.get("strategy") or {}).get("version")
+        strategy = settings.get("strategy") or {}
+        configured = strategy.get("tickers")
+        # 설정 후보는 0%까지 명시해야 한다. 목표 누락을 전량 매도 지시로 해석하지 않는다.
+        if configured is not None and (not isinstance(configured, list)
+                or not all(valid_ticker(ticker) for ticker in configured)
+                or len(set(configured)) != len(configured)
+                or set(configured) != {row["ticker"] for row in rows}):
+            raise ValueError
+        version = strategy.get("version")
         if version is not None and any(r["strategy_version"] != version for r in rows):
             raise ValueError
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -199,12 +181,11 @@ def _account(raw):
 def _check_window(settings, now, execution_date):
     # plan은 기록용으로 장외에서도 가능하지만, trade는 거래일과 설정된 시간에만 진행한다.
     try:
-        start, end = (time.fromisoformat(value.strip()) for value in settings["order_window"].split("~"))
-        if start.tzinfo or end.tzinfo or start >= end:
-            raise ValueError
+        start, end = parse_order_window(settings["order_window"])
     except (KeyError, AttributeError, TypeError, ValueError):
         raise StopRun("ORDER_WINDOW_UNSET") from None
-    if now.date() != execution_date or not is_trading_day(now.date()) or not start <= now.time() <= end:
+    # 종료 시각부터는 새 주문을 전송하지 않고 남은 주문을 취소하는 단계다.
+    if now.date() != execution_date or not is_trading_day(now.date()) or not start <= now.time() < end:
         raise StopRun("OUTSIDE_ORDER_WINDOW")
 
 
@@ -212,7 +193,7 @@ def _check_policy(settings):
     # 운용 전략과 체결 정책은 팀이 확정해 명시한 값만 사용한다.
     strategy, policy = settings.get("strategy"), settings.get("execution")
     if (not isinstance(strategy, Mapping) or not strategy.get("name")
-            or not isinstance(policy, Mapping) or policy.get("order_type") not in ("limit", "market")
+            or not isinstance(policy, Mapping) or policy.get("order_type") not in ("limit", "market", "best_limit")
             or not integer(policy.get("fill_wait_sec"), 1)
             or policy.get("on_unfilled") not in ("cancel", "reprice", "keep")
             or not integer(policy.get("max_retries")) or type(policy.get("recheck_before_retry")) is not bool):
@@ -240,12 +221,37 @@ class _Run:
         for plan in plans:
             plan["plan_id"] = db.save_plan(self.connection, self.run_id, plan)
 
+    def target_quantity_reasons(self, plan, account, target_weights, quote):
+        # 실제 운용 후보가 명시된 경우만 독립 검산한다. 기존 가상 입력은 전략 계산이 생략돼 있다.
+        if not (self.settings.get("strategy") or {}).get("tickers") or not isinstance(quote, Mapping):
+            return []
+        try:
+            price = money(quote.get("price"))
+            if price <= 0:
+                return []  # 시세 오류는 check_order가 기록한다.
+            ticker = plan["ticker"]
+            equity = account["cash_available"] + sum(account["market_values"].values())
+            exact = equity * money(target_weights.get(ticker, 0)) / price
+            nearest = exact.to_integral_value()
+            if abs(exact - nearest) <= Decimal("1e-12"):
+                exact = nearest
+            held = account["positions"].get(ticker, 0)
+        except ValueError:
+            return []
+        # 주문 계획의 잔여 금액 배분은 정수 주 반올림으로 종목당 최대 한 주까지 허용한다.
+        if plan["side"] == "buy":
+            limit = max(0, int(exact.to_integral_value(rounding=ROUND_CEILING)) - held)
+        else:
+            limit = max(0, held - int(exact.to_integral_value(rounding=ROUND_FLOOR)))
+        return ["TARGET_QUANTITY_LIMIT"] if plan["quantity"] > limit else []
+
     def gate(self, plans, account, duplicates=(), *, fresh=False, provisional_buys=False):
         # 일일 한도에는 이미 전송한 요청과 이 묶음에서 통과한 계획을 모두 반영한다.
         count, seen = db.daily_order_usage(self.connection, self.day)
         seen.update(duplicates)
         cash = account["cash_available"]
-        buy_targets = {row["ticker"] for row in self.targets if row["target_weight"] > 0}
+        target_weights = {row["ticker"]: row["target_weight"] for row in self.targets}
+        buy_targets = {ticker for ticker, weight in target_weights.items() if weight > 0}
         blocked = False
         for plan in sorted(plans, key=lambda p: p["side"] != "sell"):
             ticker = plan["ticker"]
@@ -260,6 +266,8 @@ class _Run:
                 )
                 if plan["side"] == "buy" and ticker not in buy_targets:
                     reasons.append("NO_BUY_TARGET")
+                if not fresh:
+                    reasons.extend(self.target_quantity_reasons(plan, account, target_weights, quote))
                 # 매도 전의 매수 계획은 현금 부족만 잠정 보류한다. 나머지 사유는 매도 전에 검사한다.
                 # 실제 매수 직전에는 이 옵션을 쓰지 않고 재조회한 금액으로 다시 점검한다.
                 if provisional_buys and plan["side"] == "buy":
@@ -274,10 +282,48 @@ class _Run:
             blocked |= bool(reasons)
         return blocked
 
+    def retry_ready(self):
+        try:
+            _check_window(self.settings, self.now(), self.day)
+        except StopRun:
+            return False
+        return not os.path.lexists(self.stop_path)
+
+    def before_retry(self, plan, status, quote):
+        """정정은 기존 계획 잔량만 대상으로 하며, 최초 주문과 같은 안전 조건을 적용한다."""
+        remaining = status.get("remaining_qty")
+        if (not self.retry_ready() or status.get("ticker") != plan["ticker"]
+                or status.get("side", plan["side"]) != plan["side"] or not integer(remaining, 1)
+                or db.filled_quantity_for_plan(self.connection, plan["plan_id"]) + remaining > plan["quantity"]):
+            return False
+        policy = self.settings["execution"]
+        recheck = policy["recheck_before_retry"]
+        account = None
+        if recheck:
+            try:
+                # 해당 종목의 실제 주문 가능 금액과 매도 가능 주 수를 다시 조회한다.
+                account = _account(self.services.account((plan["ticker"],)))
+            except Exception:
+                self.notifier.send("error", "정정 차단 RETRY_ACCOUNT_UNAVAILABLE")
+                return False
+        count, seen = db.daily_order_usage(self.connection, self.day, same_plan_id=plan["plan_id"])
+        retry_plan = {**plan, "quantity": remaining}
+        reasons = check_order(
+            retry_plan, quote=quote, execution_date=self.day, settings=self.settings, stop_path=self.stop_path,
+            data_problems=self.market.get("data_problems"), daily_count=count, seen_tickers=seen,
+            cash_available=account["cash_available"] if account is not None else None,
+            sellable_quantity=account["sellable"].get(plan["ticker"]) if account is not None else None,
+        )
+        if not recheck:
+            reasons = [r for r in reasons if r not in ("CASH_UNKNOWN", "SELLABLE_UNKNOWN")]
+        if reasons:
+            self.notifier.send("skip", f'{plan["ticker"]} 정정 차단 {", ".join(reasons)}')
+        return not reasons and self.retry_ready()
+
     def may_revise(self):
         # 정정도 새 주문이므로 STOP과 하루 한도를 다시 본다. gate는 같은 종목을 중복으로 막아 여기에 쓸 수 없다.
         count, _ = db.daily_order_usage(self.connection, self.day)
-        return not os.path.lexists(self.stop_path) and count < self.settings["max_daily_orders"]
+        return self.retry_ready() and count < self.settings["max_daily_orders"]
 
     def submit(self, plan):
         if plan["quantity"] == 0:
@@ -312,24 +358,28 @@ class _Run:
             # 자동 재전송하지 않는다. 접수 여부는 멈추기 전에 settle이 KIS에서 확인한다.
             raise StopRun("ORDER_UNKNOWN" if status == "unknown" else "ORDER_REJECTED", "failed")
         self.notifier.send("order", f'{plan["ticker"]} {plan["side"]} 요청 접수')
+        # YAML 정책은 보존하고, 그 실행에서 필요한 재조회와 STOP 검사를 호출 가능한 값으로 연결한다.
+        policy = {**self.settings["execution"],
+                  "before_retry": lambda status, quote: self.before_retry(plan, status, quote),
+                  "may_send_retry": self.retry_ready}
         report = self.services.track(self.connection, plan["plan_id"], order_id, order_no, dict(plan),
-                                     self.settings["execution"], self.may_revise)
+                                     policy, self.may_revise)
         if not isinstance(report, Mapping) or type(report.get("complete")) is not bool:
             raise StopRun("FILL_REPORT_INVALID", "failed")
         with db.transaction(self.connection):
             for fill in _rows(report["fills"]):
                 db.record_fill(self.connection, order_id, order_no, fill)
-            quantity = self.connection.execute(
-                "SELECT coalesce(sum(quantity), 0) FROM fills WHERE order_id=?", (order_id,),
-            ).fetchone()[0]
+            quantity = db.filled_quantity_for_plan(self.connection, plan["plan_id"])
             if quantity > plan["quantity"]:
                 raise StopRun("FILL_QUANTITY_INVALID", "failed")
             if report["complete"]:
                 db.finish_plan(self.connection, plan["plan_id"])
         self.notifier.send("fill", f'{plan["ticker"]} 체결 {quantity}주 확인')
-        # 부분 체결 후 매수 여부는 아직 미확정이므로 완전한 체결이 아니면 이후 주문을 중단한다.
-        if not report["complete"] or quantity != plan["quantity"]:
+        # 미확정 잔량이 살아 있으면 멈춘다. 취소 등으로 잔량 종료가 확정되면 다음 주문을 검사한다.
+        if not report["complete"]:
             raise StopRun("ORDER_NOT_FULLY_FILLED", "failed")
+        if quantity < plan["quantity"]:
+            self.notifier.send("fill", f'{plan["ticker"]} 미체결 {plan["quantity"] - quantity}주 종료 확인')
 
     def reconcile(self, before):
         after = self.account(snapshot=True)
@@ -357,31 +407,59 @@ class _Run:
         self.notifier.send("order", "미완료 주문 정리 완료 (KIS에 남은 수량 없음)")
         return True
 
-    def execute(self, mode):
-        if not self.settle(cancel=mode != "plan"):
-            raise StopRun("UNRESOLVED_ORDERS", "failed" if mode == "settle" else "skipped")
-        if mode == "settle":
+    def recover_previous(self, *, failure_status="skipped", announce_success=True):
+        """새 주문을 계산하기 전에 이전 요청과 잔고 대조를 복원한다."""
+        if not db.needs_order_recovery(self.connection):
             return
+        recover = getattr(self.services, "recover", None)
+        if not callable(recover):
+            if not self.settle(cancel=True) or db.needs_order_recovery(self.connection):
+                raise StopRun("UNRESOLVED_ORDERS", failure_status)
+            return
+        try:
+            reason = recover(self.connection)
+        except Exception:
+            raise StopRun("UNRESOLVED_ORDERS", failure_status) from None
+        if reason == "RECOVERY_BALANCE_MISMATCH":
+            self.notifier.send("mismatch", "이전 실행 복원 잔고 불일치 확인 필요")
+        if reason is not None or db.needs_order_recovery(self.connection):
+            raise StopRun(reason or "UNRESOLVED_ORDERS", failure_status)
+        if announce_success:
+            self.notifier.send("order", "이전 주문·체결 복원 및 잔고 대조 완료")
+
+    def execute(self, mode):
         if mode == "trade":
+            # 새 trade는 재시작 복원의 엄격한 주문 식별 및 잔고 대조를 먼저 거친다.
+            self.recover_previous()
             _check_window(self.settings, self.now(), self.day)
             if os.path.lexists(self.stop_path):
                 raise StopRun("STOP_FILE")
             _check_policy(self.settings)
+        elif mode == "settle":
+            had_pending = db.has_unresolved_orders(self.connection)
+            if not self.settle(cancel=True):
+                raise StopRun("UNRESOLVED_ORDERS", "failed")
+            self.recover_previous(failure_status="failed", announce_success=not had_pending)
+            return
+        elif not self.settle(cancel=False) or db.needs_order_recovery(self.connection):
+            raise StopRun("UNRESOLVED_ORDERS")
         self.market = self.services.refresh_prices(self.day, self.settings)
         if not isinstance(self.market, Mapping) or not isinstance(self.market.get("quotes"), Mapping):
             raise StopRun("MARKET_INPUT_INVALID")
+        problems = self.market.get("data_problems")
+        if not isinstance(problems, (list, tuple)) or problems:
+            # 검증되지 않은 데이터로 전략/수량 계산에 진입하지 않는다. runs에 실패 사유를 남긴다.
+            raise StopRun("DATA_INVALID")
         self.targets = _targets(self.services.target_weights(self.market, self.day, self.settings), self.day, self.settings)
         before = self.account(snapshot=True)
         plans, duplicates = _plans(self.services.order_plans(self.targets, self.market, before, self.settings))
         with db.transaction(self.connection):
             db.save_targets(self.connection, self.run_id, self.targets)
             self.save_plans(plans)
-        problems = self.market.get("data_problems")
-        invalid_data = not isinstance(problems, (list, tuple)) or bool(problems)
-        if mode == "plan" or duplicates or invalid_data:
+        if mode == "plan" or duplicates:
             blocked = self.gate(plans, before, duplicates)
             self.notifier.send("plan", f"계획 {len(plans)}건 저장 (주문 전송 없음)")
-            if blocked or duplicates or invalid_data or os.path.lexists(self.stop_path):
+            if blocked or duplicates or os.path.lexists(self.stop_path):
                 raise StopRun("PLAN_GATE_BLOCKED")
             return  # plan 모드에서는 place, track, reconcile을 호출하지 않는다.
 
@@ -408,8 +486,16 @@ class _Run:
                 self.submit(plan)
         except BaseException as exc:
             # 어떤 이유로 멈추든 남은 주문부터 정리한다. 모두 확정됐으면 잔고를 대조한다.
-            if self.settle(cancel=True) and isinstance(exc, StopRun):
-                self.reconcile(before)
+            self.connection.rollback()
+            if self.settle(cancel=True):
+                if isinstance(exc, StopRun):
+                    self.reconcile(before)
+                elif db.run_has_order_requests(self.connection, self.run_id):
+                    try:
+                        self.reconcile(before)
+                    except Exception as error:
+                        # 원래 실패 사유는 유지하고 다음 실행에서 잔고 대조를 복원한다.
+                        logging.warning("중단된 실행의 잔고 대조 실패: %s", type(error).__name__)
             raise
         self.reconcile(before)
 
@@ -422,22 +508,33 @@ def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="pap
         raise ValueError("실전 주문에는 --confirm-live가 필요합니다")
     if not isinstance(settings, Mapping):
         raise ValueError("운용 설정이 필요합니다")
+    if settings.get("paper_only") and env == "live":
+        raise ValueError("모의 전용 설정을 실전 환경에서 사용할 수 없습니다")
     notifier = Notifier(settings.get("notify")) if notifier is None else notifier
     started = _local_now(clock)
     day = started.date() if execution_date is None else _day(execution_date)
     run_id = uuid4().hex
     with execution_lock(lock_path) as acquired, closing(db.connect(db_path)) as connection:
-        db.start_run(connection, run_id, started)
+        if not acquired:
+            # 다른 프로세스가 잡은 잠금과는 별개인 locked 기록을 원자적으로 완료한다.
+            with db.transaction(connection):
+                db.start_run(connection, run_id, started)
+                db.finish_run(connection, run_id, "locked", started, "EXECUTION_LOCKED")
+            notifier.send("skip", "EXECUTION_LOCKED")
+            return RunResult(run_id, "locked", "EXECUTION_LOCKED")
+        with db.transaction(connection):
+            db.fail_interrupted_runs(connection, run_id, started)
+            db.start_run(connection, run_id, started)
         status, reason = "ok", None
         run = _Run(connection, run_id, day, settings, services, notifier, stop_path, clock)
         try:
-            if not acquired:
-                raise StopRun("EXECUTION_LOCKED", "locked")
             if not is_trading_day(day):
                 raise StopRun("NON_TRADING_DAY")
             methods = ["refresh_prices", "target_weights", "account", "order_plans"]
             if mode != "plan":
-                methods += ["quote", "place", "track", "settle", "reconcile"]
+                methods += ["quote", "place", "track", "reconcile"]
+                if mode == "settle" or not callable(getattr(services, "recover", None)):
+                    methods.append("settle")
                 if getattr(services, "broker_env", None) != KIS_ENV[env]:
                     raise StopRun("BROKER_ENV_MISMATCH", "failed")
             if any(not callable(getattr(services, name, None)) for name in methods):
@@ -445,6 +542,8 @@ def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="pap
             run.execute(mode)
         except StopRun as exc:
             status, reason = exc.status, exc.reason
+            if status == "skipped" and reason == "OUTSIDE_ORDER_WINDOW" and db.run_has_order_requests(connection, run_id):
+                status = "failed"
         except KeyboardInterrupt:
             status, reason = "failed", "INTERRUPTED"
         except Exception as exc:
@@ -501,6 +600,8 @@ def main(argv=None, *, services=None):
         day = _day(payload["execution_date"]) if args.input else None
     except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
         parser.error("설정 또는 계획 입력 파일을 읽을 수 없습니다")
+    if settings.get("paper_only") and args.env == "live":
+        parser.error("모의 전용 설정을 실전 환경에서 사용할 수 없습니다")
     if args.input:
         services = OfflinePlan(payload)
         # 로컬 입력 검증은 모의/실전 운영 DB와 별도 파일을 사용하고 알림도 화면에만 남긴다.
