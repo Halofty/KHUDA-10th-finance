@@ -5,20 +5,20 @@ from khuda_quant.execution.risk_gate import valid_ticker
 from khuda_quant.kis.services import KisServices
 
 if __package__:
-    from .test_services import SETTINGS, WINNERS, flow
+    from .test_services import SETTINGS, LOSER, WINNERS, flow
 else:
-    from test_services import SETTINGS, WINNERS, flow
+    from test_services import SETTINGS, LOSER, WINNERS, flow
 
 
 @pytest.mark.parametrize("second", [0.5, 0.5000000000000002, 0.500000000001])
 def test_c2_rebalance_accepts_only_roundoff(flow, second):
-    run = flow("plan", weights={WINNERS[0]: 0.5, WINNERS[1]: second})
+    run = flow("plan", weights={LOSER: 0, WINNERS[0]: 0.5, WINNERS[1]: second})
     assert run.status == "ok", run.reason
     assert not run.broker.orders
 
 
 def test_c2_over_tolerance(flow):
-    run = flow("plan", weights={WINNERS[0]: 0.5, WINNERS[1]: 0.5000000000011})
+    run = flow("plan", weights={LOSER: 0, WINNERS[0]: 0.5, WINNERS[1]: 0.5000000000011})
     assert run.reason == "TARGETS_INVALID"
     assert run.query("SELECT count(*) FROM order_plans") == [(0,)]
 

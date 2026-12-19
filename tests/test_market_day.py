@@ -1,4 +1,4 @@
-"""실제 2026년 휴장일과 연도 경계에서 거래일 계산을 검증한다."""
+"""2026년~2027년 2월의 휴장일과 지원 범위 경계에서 거래일 계산을 검증한다."""
 
 from datetime import date, datetime
 import tomllib
@@ -11,13 +11,19 @@ from khuda_quant.market_day import DEFAULT_CALENDAR_PATH, is_trading_day, next_t
 # assert는 기대한 결과와 다르면 테스트를 실패시키며, assert not은 False인지 확인한다.
 
 
-@pytest.mark.parametrize("day", [date(2026, 1, 2), date(2026, 6, 8), date(2026, 11, 20)])
+@pytest.mark.parametrize("day", [
+    date(2026, 1, 2), date(2026, 6, 8), date(2026, 11, 20),
+    date(2027, 1, 4), date(2027, 2, 5), date(2027, 2, 10), date(2027, 2, 26),
+])
 def test_weekday_is_trading_day(day):
     # 일반 평일과 대체휴일이 아닌 현충일 다음 월요일은 거래일이어야 한다.
     assert is_trading_day(day)
 
 
-@pytest.mark.parametrize("day", [date(2026, 11, 21), date(2026, 11, 22)])
+@pytest.mark.parametrize("day", [
+    date(2026, 11, 21), date(2026, 11, 22),
+    date(2027, 2, 6), date(2027, 2, 7), date(2027, 2, 28),
+])
 def test_weekend_is_closed(day):
     # 토요일과 일요일은 휴장일 파일에 따로 적지 않아도 거래일에서 제외한다.
     assert not is_trading_day(day)
@@ -29,8 +35,9 @@ def test_weekend_is_closed(day):
     date(2026, 6, 3), date(2026, 7, 17), date(2026, 8, 17), date(2026, 9, 24),
     date(2026, 9, 25), date(2026, 10, 5), date(2026, 10, 9), date(2026, 12, 25),
     date(2026, 12, 31),
+    date(2027, 1, 1), date(2027, 2, 8), date(2027, 2, 9),
 ])
-def test_2026_holiday_is_closed(day):
+def test_holiday_is_closed(day):
     # 설정 파일에 등록한 공휴일·대체공휴일·선거일·연말 휴장이 모두 제외되는지 검사한다.
     assert not is_trading_day(day)
 
@@ -43,13 +50,17 @@ def test_2026_holiday_is_closed(day):
     (date(2026, 5, 22), date(2026, 5, 26)),
     (date(2026, 9, 23), date(2026, 9, 28)),
     (date(2026, 12, 24), date(2026, 12, 28)),
+    (date(2026, 12, 30), date(2027, 1, 4)),
+    (date(2026, 12, 31), date(2027, 1, 4)),
+    (date(2027, 2, 5), date(2027, 2, 10)),
+    (date(2027, 2, 25), date(2027, 2, 26)),
 ])
 def test_next_trading_day_skips_closed_days(day, expected):
     # 정상 평일, 주말, 설·추석 연휴 등을 지나 예상한 첫 거래일에 도착해야 한다.
     assert next_trading_day(day) == expected
 
 
-@pytest.mark.parametrize("day", [date(2025, 12, 31), date(2027, 1, 2)])
+@pytest.mark.parametrize("day", [date(2025, 12, 31), date(2028, 1, 2)])
 @pytest.mark.parametrize("function", [is_trading_day, next_trading_day])
 def test_uncovered_year_always_raises(day, function):
     # 두 함수 모두 미등록 연도에서 멈춰야 한다. raises 안에서 예상한 오류가 나면 통과한다.
@@ -57,10 +68,18 @@ def test_uncovered_year_always_raises(day, function):
         function(day)
 
 
-@pytest.mark.parametrize("day", [date(2026, 12, 30), date(2026, 12, 31)])
-def test_next_trading_day_stops_at_uncovered_year(day):
-    # 2026년 말에서 다음 거래일을 찾다가 2027년 목록이 필요해지면 오류로 중단해야 한다.
-    with pytest.raises(LookupError, match="2027"):
+@pytest.mark.parametrize("day", [date(2027, 3, 1), date(2027, 3, 2), date(2027, 3, 6)])
+@pytest.mark.parametrize("function", [is_trading_day, next_trading_day])
+def test_date_after_covered_through_always_raises(day, function):
+    # 2027년으로 등록된 연도라도 확인한 2월 말 이후에는 주말과 평일 모두 중단한다.
+    with pytest.raises(LookupError, match="2027-02-28"):
+        function(day)
+
+
+@pytest.mark.parametrize("day", [date(2027, 2, 26), date(2027, 2, 27), date(2027, 2, 28)])
+def test_next_trading_day_stops_after_covered_through(day):
+    # 다음 거래일을 찾다가 3월에 도달하면 추가 자료가 필요하므로 오류로 중단한다.
+    with pytest.raises(LookupError, match="2027-02-28"):
         next_trading_day(day)
 
 
@@ -83,6 +102,7 @@ def test_explicit_calendar_supports_year_boundary(tmp_path):
     calendar = tmp_path / "holidays.toml"
     calendar.write_text("covered_years = [2026, 2027]\nclosed = [2027-01-01]\n", encoding="utf-8")
     assert next_trading_day(date(2026, 12, 31), calendar_path=calendar) == date(2027, 1, 4)
+    assert is_trading_day(date(2027, 3, 2), calendar_path=calendar)
 
 
 @pytest.mark.parametrize("content", [
@@ -94,6 +114,11 @@ def test_explicit_calendar_supports_year_boundary(tmp_path):
     "covered_years = [2026]\nclosed = [2026-11-21]",
     "covered_years = [2026]\nclosed = [2026-01-01, 2026-01-01]",
     "covered_years = [2026]",
+    'covered_years = [2026, 2027]\ncovered_through = "2027-02-28"\nclosed = []',
+    "covered_years = [2026, 2027]\ncovered_through = 2027-02-28T00:00:00\nclosed = []",
+    "covered_years = [2026, 2027]\ncovered_through = 2026-12-31\nclosed = []",
+    "covered_years = [2026, 2027]\ncovered_through = 2028-02-29\nclosed = []",
+    "covered_years = [2026, 2027]\ncovered_through = 2027-02-28\nclosed = [2027-03-01]",
 ])
 def test_invalid_calendar_is_rejected(tmp_path, content):
     # 빈 연도 목록·잘못된 날짜 형식·중복·주말 등록 등 설정 오류를 조용히 무시하면 안 된다.
@@ -109,9 +134,13 @@ def test_missing_calendar_is_not_treated_as_open(tmp_path):
         is_trading_day(date(2026, 11, 20), calendar_path=tmp_path / "missing.toml")
 
 
-def test_calendar_covers_exactly_2026_weekday_closures():
-    # 실제 설정의 지원 연도와 휴장일 개수가 이번에 확인한 2026년 자료와 일치하는지 검사한다.
+def test_calendar_covers_exactly_confirmed_weekday_closures():
+    # 실제 설정의 지원 기간과 연도별 평일 휴장일이 확인한 공식 자료와 일치하는지 검사한다.
     with DEFAULT_CALENDAR_PATH.open("rb") as calendar_file:
         calendar = tomllib.load(calendar_file)
-    assert calendar["covered_years"] == [2026]
-    assert len(calendar["closed"]) == 17
+    assert calendar["covered_years"] == [2026, 2027]
+    assert calendar["covered_through"] == date(2027, 2, 28)
+    assert sum(day.year == 2026 for day in calendar["closed"]) == 17
+    assert {day for day in calendar["closed"] if day.year == 2027} == {
+        date(2027, 1, 1), date(2027, 2, 8), date(2027, 2, 9),
+    }

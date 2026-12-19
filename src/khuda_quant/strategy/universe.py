@@ -1,6 +1,14 @@
 """팀이 신호 기준일별로 수집한 candidates.csv를 읽는다."""
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
+
+
+def configured_candidates_path(value) -> Path:
+    """설정에 들어 있는 상대 경로는 연구와 운용이 공유하는 프로젝트 기준으로 해석한다."""
+    path = Path(value)
+    return path if path.is_absolute() else Path(__file__).resolve().parents[3] / path
 
 
 def read_candidates(path):

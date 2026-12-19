@@ -6,7 +6,7 @@ import pytest
 import requests
 import yaml
 
-from khuda_quant.reporting.notifier import Notifier, redact
+from khuda_quant.reporting.notifier import Notifier, main, redact
 
 
 def test_missing_webhook_falls_back_to_output():
@@ -85,3 +85,26 @@ def test_mapping_is_not_serialized_into_notifications():
     with pytest.raises(TypeError):
         notifier.send("error", {"settings": "secret"})
     assert messages == []
+
+
+def test_explicit_slack_check_accepts_webhook_without_exposing_url():
+    url = "https://hooks.slack.com/services/TEST/VERIFY/SYNTHETIC"
+    calls, output = [], []
+
+    def post(address, **kwargs):
+        calls.append((address, kwargs))
+        return SimpleNamespace(status_code=200)
+
+    assert main(["--check-slack"], environ={"SLACK_WEBHOOK_URL": url},
+                output=output.append, post=post) == 0
+    assert len(calls) == 1 and calls[0][0] == url
+    assert "수신 확인용 테스트" in calls[0][1]["json"]["text"]
+    assert all(url not in message for message in output)
+
+
+@pytest.mark.parametrize("env", [{}, {"SLACK_WEBHOOK_URL": "https://example.invalid/webhook"}])
+def test_slack_check_missing_or_invalid_webhook_does_not_claim_success(env):
+    messages = []
+    assert main(["--check-slack"], environ=env, output=messages.append,
+                post=lambda *_a, **_kw: pytest.fail("웹훅 정보가 없으면 전송하지 않음")) == 1
+    assert messages

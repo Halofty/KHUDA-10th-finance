@@ -27,14 +27,16 @@
 #   지난 날짜의 주문은 장 마감으로 효력이 끝났으므로 체결만 기록한다. 확인하지 못하면 False → 다음 실행이 막힌다
 # - 주문의 끝(_closed) = 잔량 0이고 체결 + 취소 + 거부 = 주문 수량. 잔량만 보면 안 된다:
 #   정정된 원주문은 잔량·취소가 모두 0으로 나와 새 주문을 놓치고, 잔량이 공란인 응답은 0으로 읽혀 미체결을 놓친다
-# - ponytail: HTS로 낸 주문이 같은 종목·방향·수량이면 우리 주문과 구별하지 못한다. 문제가 되면 주문 시각까지 비교
-# - ponytail: 정정 전 잔고 재확인(recheck_before_retry)은 안 함. 잔량만 정정하므로 수량이 늘지 않는다
+# - 운영 실행부가 전달하는 may_revise/before_retry/may_send_retry는 STOP, 시간, 주문 한도와 잔고를 검사한다.
+# - 새 trade의 재시작 복원은 recovery.py에서 주문 시각·유형과 잔고를 확인한다.
 import logging
 import time
+from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from khuda_quant.execution.risk_gate import nav_gap_reasons
 from khuda_quant.kis.client import KisError, KisUnknown
 from khuda_quant.store import db
 
@@ -44,7 +46,6 @@ CANCEL_CONFIRM_POLLS = 6  # 취소 뒤 끝난 것을 확인할 때까지 조회 
 SETTLE_SEC = 120  # settle이 확인을 계속하는 시간. 15:20 종가 동시호가 전에 끝나야 한다
 SETTLE_CANCELS = 3  # settle이 보내는 취소 횟수. 남은 수량이 없으면 거절될 뿐이라 여러 번 보내도 된다
 UNSEEN_SEC = 60  # 신규·정정 요청이 이만큼 지나도 주문 목록에 없으면 접수되지 않은 것으로 본다
-MAX_NAV_GAP = 0.005  # 전략팀 8-3: 현재가가 iNAV ±0.5% 밖이면 주문 안 함
 
 
 def _recorded(connection, order_id) -> tuple[int, float]:
@@ -55,31 +56,31 @@ def _recorded(connection, order_id) -> tuple[int, float]:
 
 
 def _save_new_fills(connection, order_id, order_no, status, now) -> None:
-    qty, amt = _recorded(connection, order_id)
-    new_qty, new_amt = status["filled_qty"] - qty, status["filled_amt"] - amt
-    if new_qty <= 0:
-        return
     with db.transaction(connection):
-        db.record_fill(connection, order_id, order_no, {
-            "fill_seq": str(status["filled_qty"]), "quantity": new_qty,
-            "price": new_amt / new_qty, "filled_at": now.isoformat(),
-        })
+        db.record_cumulative_fill(connection, order_id, order_no, status["filled_qty"], status["filled_amt"], now)
 
 
-def _quote_ok(broker, ticker, policy) -> bool:
+def _retry_quote(broker, ticker, policy):
     # 정정(재주문) 직전 확인: 거래정지 아님 + 현재가가 iNAV ±max_nav_gap 안. 조회 실패도 정정하지 않음 → 취소
     try:
         quote = broker.quote(ticker)
     except KisError:
-        return False
-    gap = quote["nav_gap"]
-    return quote["halted"] is False and gap is not None and abs(gap) <= policy.get("max_nav_gap", MAX_NAV_GAP)
+        return None
+    if (isinstance(quote, Mapping) and quote.get("halted") is False
+            and not nav_gap_reasons(quote, policy, required=True)):
+        return quote
+    return None
 
 
-def _request(connection, broker, plan_id, kind, current, now, order_type):
+def _request(connection, broker, plan_id, kind, current, now, order_type, *, before_send=None):
     # 정정·취소 요청을 먼저 기록하고 보낸다. 반환: 새 주문 {order_id, order_no, org_no} | None(거절) | "unknown"
     with db.transaction(connection):
         order_id = db.record_order_request(connection, plan_id, now, kind=kind)
+    if before_send is not None and not before_send():
+        # 기록 후 외부 호출 직전 STOP/마감 조건이 바뀌면 발송하지 않았음을 확정한다.
+        with db.transaction(connection):
+            db.record_order_response(connection, order_id, "rejected", responded_at=now)
+        return None
     try:
         if kind == "revise":
             reply = broker.revise(current["order_no"], current["org_no"], order_type)
@@ -99,13 +100,15 @@ def _request(connection, broker, plan_id, kind, current, now, order_type):
 
 
 def track(broker, connection, plan_id, order_id, order_no, policy, deadline: datetime,
-          *, may_revise, org_no=None, clock=lambda: datetime.now(KST), sleep=time.sleep) -> dict:
+          *, may_revise=None, org_no=None, clock=lambda: datetime.now(KST), sleep=time.sleep,
+          before_retry=None, may_send_retry=None) -> dict:
     orders = [{"order_id": order_id, "order_no": order_no, "org_no": org_no}]
     try:
-        return _track(broker, connection, plan_id, order_id, policy, deadline, orders, may_revise, clock, sleep)
+        return _track(broker, connection, plan_id, order_id, policy, deadline, orders, clock, sleep,
+                      before_retry, may_send_retry, may_revise)
     except BaseException:
         connection.rollback()  # 트랜잭션 도중에 멈췄으면 되돌린다. 열려 있으면 취소 요청을 기록할 수 없다
-        if policy.get("on_unfilled") != "keep":
+        if policy.get("on_unfilled") != "keep" and orders[-1]["org_no"] is not None:
             with suppress(Exception):  # 취소도 실패하면 원래 오류를 올리고 settle에 맡긴다
                 try:
                     _request(connection, broker, plan_id, "cancel", orders[-1], clock(), None)
@@ -114,7 +117,8 @@ def track(broker, connection, plan_id, order_id, order_no, policy, deadline: dat
         raise
 
 
-def _track(broker, connection, plan_id, order_id, policy, deadline, orders, may_revise, clock, sleep) -> dict:
+def _track(broker, connection, plan_id, order_id, policy, deadline, orders, clock, sleep,
+           before_retry=None, may_send_retry=None, may_revise=None) -> dict:
     on_unfilled = policy.get("on_unfilled", "reprice")
     retries = 0
 
@@ -122,7 +126,7 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, may_
         try:
             status = broker.fills(current["order_no"])
         except KisError as error:
-            logging.warning("체결 조회 실패, 다음 주기에 다시 조회: %s", error)
+            logging.warning("체결 조회 실패, 다음 주기에 다시 조회: %s", type(error).__name__)
             return None
         if status is None:  # 접수 직후 아직 조회에 안 보일 수 있다
             return None
@@ -140,11 +144,24 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, may_
         return {"complete": complete, "fills": [dict(row) for row in rows],
                 "filled_qty": sum(q for q, _ in totals), "filled_amt": round(sum(a for _, a in totals))}
 
+    def retry_ready():
+        return clock() < deadline and (may_send_retry is None or may_send_retry())
+
+    def allow_revise(status):
+        if (status is None or status["remaining_qty"] <= 0 or on_unfilled != "reprice"
+                or retries >= policy["max_retries"] or not retry_ready()):
+            return False
+        quote = _retry_quote(broker, status["ticker"], policy)
+        if quote is None or (before_retry is not None and not before_retry(status, quote)):
+            return False
+        # 느린 시세/잔고 응답 뒤에도 마감과 STOP을 다시 확인한다.
+        return (may_revise is None or may_revise()) and retry_ready()
+
     while True:
         current = orders[-1]
         wait_until = min(clock().timestamp() + policy["fill_wait_sec"], deadline.timestamp())
         while (status := poll(current)) is None or not _closed(status):
-            if clock().timestamp() >= wait_until:
+            if clock().timestamp() >= wait_until or (may_send_retry is not None and not may_send_retry()):
                 break
             sleep(POLL_SEC)
         if status is not None and _closed(status):
@@ -155,15 +172,16 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, may_
         if on_unfilled == "keep":
             return report(False)
 
-        if (status is not None and on_unfilled == "reprice" and retries < policy["max_retries"] and clock() < deadline
-                and _quote_ok(broker, status["ticker"], policy) and may_revise() and clock() < deadline):  # 시세 조회가 늦어질 수 있다
-            reply = _request(connection, broker, plan_id, "revise", current, clock(), policy.get("order_type", "best_limit"))
+        if allow_revise(status):
+            reply = _request(connection, broker, plan_id, "revise", current, clock(),
+                             policy.get("order_type", "best_limit"), before_send=retry_ready)
             if reply == "unknown":
                 return report(False)
             if reply:
                 orders.append(reply)  # 아래에서 오류가 나도 긴급 취소가 새 주문을 향하도록 먼저 바꾼다
             status = poll(current)  # 정정 직전에 체결된 몫을 원주문에 기록
             if reply:
+                # 원주문 조회가 실패해도 새 주문을 추적하고, report에서 이전 체결을 다시 확인한다.
                 retries += 1
                 continue
             if status is not None and _closed(status):
@@ -239,7 +257,7 @@ def settle(broker, connection, plan_id, *, cancel, clock=lambda: datetime.now(KS
         try:
             rows = {row["order_no"]: row for row in broker.find_orders(ticker, side, f"{ordered:%Y%m%d}")}
         except KisError as error:
-            logging.warning("주문 목록 조회 실패, 다음 주기에 다시 조회: %s", error)
+            logging.warning("주문 목록 조회 실패, 다음 주기에 다시 조회: %s", type(error).__name__)
             continue
         live = clock().date() == ordered.date()
         at = clock() if live else ordered

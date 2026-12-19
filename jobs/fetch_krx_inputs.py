@@ -26,7 +26,7 @@ def main():
     # C9. 기준일을 넘긴 거래일이 있으면 KRX에 접속하거나 파일을 쓰기 전에 중단한다.
     try:
         sessions = turnover_sessions(pd.read_csv(args.sessions, dtype={"date": str})["date"], args.as_of)
-    except ValueError as error:
+    except (ValueError, KeyError) as error:
         parser.error(str(error))
     fetcher = KrxFetcher()
     tables = {

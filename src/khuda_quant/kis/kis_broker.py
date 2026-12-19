@@ -15,7 +15,7 @@
 #     order_type: best_limit(최유리지정가, 전략팀 결정) | market(시장가). 둘 다 단가 "0"
 #     KisUnknown이면 접수됐을 수 있음 → 호출자가 unknown으로 기록하고 find_orders로 확인 (재전송 금지)
 # - fills(order_no): 당일 주문 한 건의 상태 → {주문·체결·잔량·취소·거부 수량, 체결 금액}. 아직 안 보이면 None
-# - find_orders(ticker, side, day): 그 날짜(YYYYMMDD, 기본 당일)의 그 종목·매매구분 주문 전부 (fill_tracker.settle이 쓴다)
+# - find_orders(ticker, side, day): 해당 거래일(date 또는 YYYYMMDD, 기본 당일)의 종목·매매구분 주문 전부 (정리 및 복원용)
 # - quote(ticker): 주문 직전 시세 → {ticker, date, price, nav, nav_gap, lower_limit, upper_limit, halted}
 #     ETF/ETN 현재가(etf_inquire_price)로 현재가·NAV(장중이면 iNAV)·상하한가, 주식 현재가(inquire_price)로 거래정지
 #     nav_gap = 현재가 / NAV - 1. ±0.5% 넘으면 주문 안 함(전략팀 8-3)은 risk_gate가 판단
@@ -26,7 +26,8 @@
 #     종목코드를 주면 1주 매수 → 체결 조회 → 잔량 정정 → 정정 주문 조회 → 잔량 취소 → 잔고까지 한 번에 (장중에만)
 import sys
 import time
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -41,6 +42,25 @@ SIDE_NAME = {code: side for side, code in SIDE_CODE.items()}
 
 def today() -> str:
     return datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y%m%d")
+
+
+def parse_market_open(rows: pd.DataFrame, day: date) -> bool:
+    """조회 일자와 KIS 개장일여부를 대조해 명확한 Y/N만 사용한다."""
+    if not {"bass_dt", "opnd_yn"} <= set(rows.columns):
+        raise ValueError("KIS 개장일 조회 결과의 필드가 없습니다")
+    values = set(rows.loc[rows["bass_dt"].astype(str) == day.strftime("%Y%m%d"), "opnd_yn"])
+    if values not in ({"Y"}, {"N"}):
+        raise ValueError("KIS 개장일 조회 결과가 불명확합니다")
+    return values == {"Y"}
+
+
+def query_market_open(env: str, day: date) -> bool:
+    """운용의 거래일 조건 확인을 위한 조회 전용 KIS 어댑터."""
+    client.connect(env)
+    from chk_holiday import chk_holiday
+
+    rows = client.call(chk_holiday, bass_dt=day.strftime("%Y%m%d"), max_depth=0)
+    return parse_market_open(rows, day)
 
 
 def parse_quote(ticker: str, etf: pd.DataFrame, stock: pd.DataFrame, day: str) -> dict:
@@ -64,16 +84,32 @@ def parse_positions(holdings: pd.DataFrame) -> dict[str, int]:
 
 def parse_holdings(holdings: pd.DataFrame) -> dict[str, dict]:
     # ord_psbl_qty(주문 가능 수량)·evlu_amt(평가금액)는 KIS 문서 기준, 모의에서 확인 전
-    # 공란을 0으로 읽으면 총자산이 줄어 과다 매도하거나 매도를 빠뜨린다 → 주문 계획을 만들기 전에 멈춘다
-    held = {}
-    for _, r in holdings.iterrows():
-        qty, value = _num(r["hldg_qty"]), _num(r["evlu_amt"])
-        if r["hldg_qty"] and qty == 0:
-            continue  # 당일 전량 매도
-        if qty <= 0 or value <= 0 or not r["ord_psbl_qty"]:
-            raise ValueError(f"{r['pdno']}: 잔고의 보유 수량·매도 가능 수량·평가금액에 공란이나 잘못된 값이 있음")
-        held[r["pdno"]] = {"qty": qty, "sellable": _num(r["ord_psbl_qty"]), "value": value}
-    return held
+    result = {}
+    for _, row in holdings.iterrows():
+        ticker = row["pdno"]
+        try:
+            qty = _required_nonnegative_int(row["hldg_qty"], "hldg_qty")
+            if qty == 0:
+                continue
+            sellable = _required_nonnegative_int(row["ord_psbl_qty"], "ord_psbl_qty")
+            value = _required_nonnegative_int(row["evlu_amt"], "evlu_amt")
+            if sellable > qty or value <= 0:
+                raise ValueError("매도 가능 수량 또는 평가금액이 유효하지 않습니다")
+        except (KeyError, ValueError) as error:
+            raise ValueError(f"{ticker}: 잔고 필드가 유효하지 않습니다 ({error})") from None
+        result[ticker] = {"qty": qty, "sellable": sellable, "value": value}
+    return result
+
+
+def _required_nonnegative_int(value, field):
+    # 보유 종목의 공란, 결측, 소수 수량은 실제 0원/0주와 다른 값이다.
+    try:
+        number = Decimal(str(value))
+        if not number.is_finite() or number < 0 or number != number.to_integral_value():
+            raise ValueError
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"KIS 잔고 필드 {field}의 숫자값이 유효하지 않습니다") from None
+    return int(number)
 
 
 def parse_order(output: pd.DataFrame) -> dict:
@@ -90,13 +126,24 @@ def parse_orders(rows: pd.DataFrame) -> list[dict]:
     # 일별 주문체결 output1 → 주문별 상태. 취소 주문은 원주문과 별도 행으로 나온다(orig_order_no가 채워짐)
     if rows.empty:
         return []
-    return [{
-        "order_no": r["odno"], "org_no": r["ord_gno_brno"], "orig_order_no": r["orgn_odno"],
-        "ticker": r["pdno"], "side": SIDE_NAME[r["sll_buy_dvsn_cd"]],
-        "qty": _num(r["ord_qty"]), "filled_qty": _num(r["tot_ccld_qty"]), "filled_amt": _num(r["tot_ccld_amt"]),
-        "remaining_qty": _num(r["rmn_qty"]), "cancelled_qty": _num(r["cncl_cfrm_qty"]),
-        "rejected_qty": _num(r.get("rjct_qty")),  # 거래소 거부 수량. KIS 문서 기준, 모의에서 확인 전이라 없으면 0
-    } for _, r in rows.iterrows()]
+    orders = []
+    for _, r in rows.iterrows():
+        order = {
+            "order_no": r["odno"], "org_no": r["ord_gno_brno"], "orig_order_no": r["orgn_odno"],
+            "ticker": r["pdno"], "side": SIDE_NAME[r["sll_buy_dvsn_cd"]],
+            "qty": _num(r["ord_qty"]), "filled_qty": _num(r["tot_ccld_qty"]), "filled_amt": _num(r["tot_ccld_amt"]),
+            "remaining_qty": _num(r["rmn_qty"]), "cancelled_qty": _num(r["cncl_cfrm_qty"]),
+            "rejected_qty": _num(r.get("rjct_qty")) if pd.notna(r.get("rjct_qty")) else 0,
+        }
+        # 복원할 때만 필요한 식별 필드다. 증권사 응답에 명시된 값만 보존한다.
+        for field, key in (("ord_dt", "order_date"), ("ord_tmd", "order_time")):
+            if field in r and pd.notna(r[field]):
+                order[key] = str(r[field])
+        kind = {"01": "revise", "02": "cancel"}.get(r.get("rvse_cncl_dvsn_cd"))
+        if kind is not None:
+            order["order_kind"] = kind
+        orders.append(order)
+    return orders
 
 
 class KisBroker:
@@ -160,20 +207,20 @@ class KisBroker:
         )
         return parse_order(output)
 
-    def _orders(self, day=None, **narrow) -> list[dict]:
-        day = day or today()
+    def _orders(self, day: date | str | None = None, **narrow) -> list[dict]:
+        query_day = day.strftime("%Y%m%d") if isinstance(day, date) else day or today()
         rows, _ = client.call(
             self._inquire_daily_ccld, **self._account(), pd_dv="inner",
-            inqr_strt_dt=day, inqr_end_dt=day,
+            inqr_strt_dt=query_day, inqr_end_dt=query_day,
             ccld_dvsn="00", inqr_dvsn="00", inqr_dvsn_3="00", **narrow,  # 전체·역순·전체
         )
         return parse_orders(rows)
 
-    def fills(self, order_no: str) -> dict | None:
-        found = [o for o in self._orders(sll_buy_dvsn_cd="00", odno=order_no) if o["order_no"] == order_no]
+    def fills(self, order_no: str, *, day: date | str | None = None) -> dict | None:
+        found = [o for o in self._orders(day, sll_buy_dvsn_cd="00", odno=order_no) if o["order_no"] == order_no]
         return found[0] if found else None
 
-    def find_orders(self, ticker: str, side: str, day: str | None = None) -> list[dict]:
+    def find_orders(self, ticker: str, side: str, day: date | str | None = None) -> list[dict]:
         return self._orders(day, sll_buy_dvsn_cd=SIDE_CODE[side], pdno=ticker)
 
     def _revise_or_cancel(self, order_no: str, org_no: str, code: str, ord_dvsn: str) -> dict:

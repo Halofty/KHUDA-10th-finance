@@ -24,7 +24,7 @@
   jobs/backtest.py     : 전략 선택 → 목표 비중(target_weight) → bt 백테스트 → 비교·검증
                          → 확정되면 config/settings.yaml의 strategy 항목을 고쳐 커밋
 
-[운용] systemd timer가 매주 월요일 실행(추후 전략팀의 계획에 따라 리밸런싱일 변경)
+[운용] systemd timer가 평일 15:00에 조건 검사, 그 주 첫 거래일에 모의 계좌 plan 실행
   market_day (ExecCondition) : 거래일·시간 판단 + 휴장일 대조(chk_holiday), 건너뛰면 사유를 SQLite에 기록
   jobs/rebalance.py    : 실행 잠금 → 미체결·이전 상태 정리 → 시세 갱신 → 확정 전략으로 목표 비중
                          → 잔고 조회 → 정수 주 주문 계획 → 사전 점검 → 매도 → 체결 확인
@@ -95,7 +95,7 @@ src/khuda_quant/
 ```bash
 uv sync                    # .venv 생성, 의존성 설치
 cp .env.example .env       # 키·계좌·Slack 주소 입력
-uv run pytest              # 테스트
+uv run python -m pytest    # 테스트
 uv run python jobs/fetch_prices.py 005930 --start 2026-11-19 --end 2026-11-20  # 시세 수집
 uv run python jobs/backtest.py --strategy momentum            # 전략 검증
 uv run python jobs/rebalance.py --mode plan --settings tests/fixtures/week2_operations.yaml --input tests/fixtures/week2_operations.json --db data/week2-demo.sqlite3  # 로컬 계획 검증
@@ -109,7 +109,7 @@ SQLite 스키마 적용·트랜잭션·백업을 로컬에서 검증할 수 있�
 테스트는 임시 DB를 사용하고 외부 API를 호출하지 않는다.
 
 ```bash
-uv run pytest -q tests/test_market_day.py tests/test_store.py
+uv run python -m pytest -q tests/test_market_day.py tests/test_store.py
 ```
 
 현재 PC에 준비한 환경에서는 PowerShell로 다음 명령을 실행해도 된다.
@@ -132,14 +132,41 @@ DB 사용법과 스키마 결정 사항은 `docs/progress.md`의 26.11.20. 기�
 `orders`에는 실제 요청 기록이 생성되지 않는다. 전체 검증은 다음과 같다.
 
 ```bash
-uv run pytest -q
+uv run python -m pytest -q
 ```
 
 운용 흐름에 연결할 팀 모듈의 인터페이스와 미확정 설정은 `docs/progress.md`의 26.11.28. 기록을 참고한다.
 `--input` 없이 실행하면 `kis/services.py`가 실제 시세·전략·KIS 계좌를 연결한다. `settings.yaml`에 `strategy`(`name`, `tickers`)와 주문 한도가 있어야 한다.
 실행이 도중에 멈춰 주문이 남았으면 `--mode settle`로 정리한다. 새 주문은 내지 않고 남은 수량만 취소한다.
 
+## 3주차 운영 기능 확인
+
+- 최초 및 정정 주문을 사전 점검하며 정정 직전 잔고, STOP, 주문 한도, 마감 시각을 다시 확인한다.
+- 접수된 신규·정정 주문의 체결량은 계획 ID 단위로 합산한다. 잔량 종료가 확정되면 다음 계획을 재점검한다.
+- 이전 요청의 유일한 증권사 주문이 확인되면 체결을 복원하고 잔고가 일치할 때 실행을 이어 간다.
+- 시세 검증 문제는 전략·계획 계산 전에 DATA_INVALID로 중단한다. 설정 후보의 모든 목표 행(0 포함)과 목표 정수 수량 범위를 검사한다.
+- `strategy.candidates_file`을 지정하면 백테스트와 실제 모듈 연결에 같은 후보 스냅샷을 사용할 수 있다.
+- 일일 대조는 거래 실행의 주문 전 잔고와 체결을 기준으로 삼는다. 이후 plan의 조회 잔고는 기준을 바꾸지 않는다.
+
+운영자가 Slack 수신을 확인할 때는 `.env`에 합의된 Webhook 주소를 넣고 다음 명령을 직접 실행한다.
+
+```bash
+uv run --env-file .env python -m khuda_quant.reporting.notifier --check-slack
+```
+
+Linux 서버에서 `uv sync`, `.env`와 모의 운용 설정을 준비한 뒤 사용자 systemd에 예약 실행을 설치한다.
+기본 예약은 15:00 모의 plan과 평일 15:40 일일 점검이며 ExecCondition은 거래일 및 KIS 개장일을 대조하여 건너뜀을 DB에 기록한다.
+
+```bash
+bash deploy/systemd/install.sh
+systemctl --user list-timers rebalance.timer daily.timer
+journalctl --user -u rebalance.service -n 30
+```
+
+로그아웃 후 실행 및 재부팅 검증, 최종 전략·한도와 실전 전환은 팀의 후속 확인 범위다.
+연결 점검의 상세 수정 사항은 `docs/flow-check.md`와 `docs/progress.md`를 참고한다.
+
 ## 아직 구현하지 않은 것
 
-단계별 구현 현황과 남은 일은 `docs/flow-check.md`에 정리한다. KIS 모의 계좌에서의 전체 흐름 실행, 운용 한도·체결 정책 합의,
-KIS 휴장일 대조·ExecCondition의 건너뜀 기록, 남은 주문 정리의 예약 실행, 실제 알림 수신 확인과 서버 배포는 후속 구현 대상이다.
+단계별 구현 현황과 남은 일은 `docs/flow-check.md`에 정리한다. KIS 모의 계좌에서 전체 흐름·개장일 대조·재시작 장애를 재현하고,
+실제 알림 수신과 Linux 서버 설치·재부팅을 검증해야 한다. 남은 주문 정리의 예약 실행, 확정 전략·운용 한도 및 실전 전환은 후속 작업이다.

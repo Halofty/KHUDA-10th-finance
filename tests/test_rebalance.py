@@ -51,7 +51,8 @@ class SampleServices:
         self.trace.append(("plans", side, account["cash_available"]))
         if side == "buy":
             # 매도 체결 후에만 매수 계획을 늘린다. 실제 수량 계산은 데이터 담당의 작업이다.
-            return [{"ticker": "000002", "side": "buy", "quantity": 3, "limit_price": 15000}]
+            return [{"ticker": "000002", "side": "buy",
+                     "quantity": min(3, int(account["cash_available"] // 15000)), "limit_price": 15000}]
         return self.sample["plans"]
 
     def quote(self, ticker):
@@ -74,7 +75,8 @@ class SampleServices:
     def track(self, connection, plan_id, order_id, order_no, plan, policy, may_revise):
         self.trace.append(("track", plan["side"]))
         quantity, ticker, price = plan["quantity"], plan["ticker"], plan["limit_price"]
-        if self.partial or self.unfinished:
+        partial = self.partial and plan["side"] == "sell"
+        if partial or self.unfinished:
             quantity = 1
         if plan["side"] == "sell":
             self.positions[ticker] -= quantity
@@ -84,7 +86,7 @@ class SampleServices:
         else:
             self.positions[ticker] = self.positions.get(ticker, 0) + quantity
             self.cash -= int(quantity * price)
-        if self.partial:
+        if partial:
             # 테스트에서 취소 접수까지 기록하고 체결 결과를 확정했다고 가정한다.
             with db.transaction(connection):
                 cancel_id = db.record_order_request(connection, plan_id, NOW, kind="cancel")
@@ -193,14 +195,16 @@ def test_lost_response_is_unknown_stops_and_blocks_next_run(setup):
     assert again.reason == "UNRESOLVED_ORDERS" and not services.trace
 
 
-def test_partial_and_cancelled_sell_does_not_start_buys(setup):
+def test_partial_and_cancelled_sell_recalculates_buys(setup):
     services, options, _ = setup
     services.partial = True
     result = run_rebalance(services, **options, mode="trade")
-    assert (result.status, result.reason) == ("failed", "ORDER_NOT_FULLY_FILLED")
-    assert [event for event in services.trace if event[0] == "place"] == [("place", "sell", 2)]
-    assert _query(options, "SELECT kind,status FROM orders ORDER BY id") == [("new", "accepted"), ("cancel", "accepted")]
-    assert _query(options, "SELECT quantity FROM fills") == [(1,)]
+    assert result.status == "ok", result.reason
+    assert [event for event in services.trace if event[0] == "place"] == [
+        ("place", "sell", 2), ("place", "buy", 2)]
+    assert _query(options, "SELECT kind,status FROM orders ORDER BY id") == [
+        ("new", "accepted"), ("cancel", "accepted"), ("new", "accepted")]
+    assert _query(options, "SELECT quantity FROM fills ORDER BY order_id") == [(1,), (2,)]
     assert _query(options, "SELECT status FROM reconciliations") == [("resolved",)]
 
 
@@ -214,7 +218,8 @@ def test_unfinished_sell_is_left_pending_and_never_buys(setup):
     assert not any(event[:2] == ("place", "buy") for event in services.trace)
 
 
-@pytest.mark.parametrize("bad_time", ["2026-11-30T09:14:59+09:00", "2026-11-30T15:10:01+09:00"])
+@pytest.mark.parametrize("bad_time", ["2026-11-30T09:14:59+09:00", "2026-11-30T15:10:00+09:00",
+                                     "2026-11-30T15:10:01+09:00"])
 def test_trade_outside_strategy_window_does_not_start_services(setup, bad_time):
     services, options, _ = setup
     options["clock"] = lambda: datetime.fromisoformat(bad_time)

@@ -5,7 +5,7 @@
 
 import argparse
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 from pathlib import Path
 from uuid import uuid4
@@ -18,7 +18,7 @@ from khuda_quant.data.fetchers import FdrFetcher
 from khuda_quant.data.validators import validate_prices
 from khuda_quant.execution.reconcile import reconcile
 from khuda_quant.kis.kis_broker import KisBroker
-from khuda_quant.market_day import is_trading_day
+from khuda_quant.market_day import is_rebalance_day, is_trading_day
 from khuda_quant.reporting.notifier import Notifier
 from khuda_quant.store import db
 
@@ -29,48 +29,32 @@ KIS_ENV = {"paper": "demo", "live": "real"}
 
 def scheduled_today(day):
     """현재 momentum과 같은 주 첫 거래일. 월요일이 휴장이면 다음 거래일로 넘어간다."""
-    if not is_trading_day(day):
-        return False
-    # 연초에는 휴장일 목록이 없는 작년 날짜를 조회하지 않는다.
-    for offset in range(1, day.weekday() + 1):
-        earlier = day - timedelta(days=offset)
-        if earlier.year == day.year and is_trading_day(earlier):
-            return False
-    return True
+    return is_rebalance_day(day)
 
 
 def expected_positions(connection):
     """주문 전 수량에 해당 실행의 체결만 한 번 반영한다."""
     # B12. 주문 요청이 있는 실행을 우선한다. 일부 체결 후 실패한 실행도 포함한다.
-    # 주문이 한 번도 없을 때만 기존처럼 가장 최근 리밸런싱 잔고를 쓴다.
+    # 주문 기록이 없으면 대조한 리밸런싱 잔고를 우선하고, 그 기록도 없으면 최근 잔고를 쓴다.
     last = connection.execute("""
         SELECT s.run_id
         FROM snapshots AS s
         JOIN runs AS r ON r.run_id = s.run_id
         WHERE r.job = 'rebalance'
-        ORDER BY (s.run_id IN (
-            SELECT p.run_id FROM order_plans AS p
-            JOIN orders AS o ON o.plan_id = p.plan_id
-        )) DESC, s.snapshot_id DESC
+        ORDER BY CASE
+            WHEN EXISTS (SELECT 1 FROM order_plans AS p JOIN orders AS o ON o.plan_id = p.plan_id
+                         WHERE p.run_id = s.run_id) THEN 2
+            WHEN EXISTS (SELECT 1 FROM reconciliations AS c WHERE c.run_id = s.run_id) THEN 1
+            ELSE 0
+        END DESC, s.snapshot_id DESC
         LIMIT 1
     """).fetchone()
     if last is None:
         return None  # 이전 기록이 없다는 뜻이다. 보유 0주와 구분한다.
     run_id = last[0]
-    rows = connection.execute(
-        "SELECT captured_at, ticker, quantity FROM snapshots WHERE run_id=? ORDER BY snapshot_id",
-        (run_id,),
-    )
-    first_time = None
-    positions = {}
-    for captured_at, ticker, qty in rows:
-        # 같은 시각에 여러 번 저장된 경우에도 첫 묶음만 읽는다.
-        if first_time is not None and captured_at != first_time:
-            break
-        first_time = captured_at
-        if ticker is None or ticker in positions:
-            break
-        positions[ticker] = qty
+    positions = db.initial_positions(connection, run_id)
+    if positions is None:
+        return None
     for fill in db.fills_for_run(connection, run_id):
         ticker = fill["ticker"]
         change = fill["quantity"] if fill["side"] == "buy" else -fill["quantity"]
@@ -150,6 +134,8 @@ def main(argv=None):
     parser.add_argument("--db", type=Path, help="리밸런싱에 사용한 SQLite 파일")
     args = parser.parse_args(argv)
     settings = yaml.safe_load(args.settings.read_text(encoding="utf-8")) or {}
+    if settings.get("paper_only") and args.env == "live":
+        parser.error("모의 전용 설정을 실전 환경에서 사용할 수 없습니다")
     notify = Notifier(settings.get("notify")).send
     path = args.db or ROOT / "data" / f"operations-{args.env}.sqlite3"
     with closing(db.connect(path)) as connection:

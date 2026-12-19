@@ -102,6 +102,22 @@ def finish_run(connection, run_id: str, status: str, finished_at: datetime, reas
         raise ValueError("종료할 실행 기록이 없습니다")
 
 
+def market_open_on(connection, day: date) -> bool | None:
+    row = connection.execute(
+        "SELECT is_open FROM market_day_checks WHERE day=?", (day.isoformat(),),
+    ).fetchone()
+    return bool(row[0]) if row is not None else None
+
+
+def save_market_open(connection, day: date, is_open: bool, checked_at: datetime) -> None:
+    if type(is_open) is not bool:
+        raise ValueError("KIS 개장 여부가 명확해야 합니다")
+    connection.execute(
+        "INSERT INTO market_day_checks(day, is_open, checked_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(day) DO NOTHING", (day.isoformat(), int(is_open), checked_at.isoformat()),
+    )
+
+
 def save_targets(connection, run_id: str, targets) -> None:
     connection.executemany(
         "INSERT INTO targets (run_id, as_of, execution_date, ticker, target_weight, strategy_version) "
@@ -218,6 +234,34 @@ def record_fill(connection, order_id: int, order_no: str, fill) -> None:
             raise ValueError("같은 체결 ID의 데이터가 서로 다릅니다")
 
 
+def record_cumulative_fill(connection, order_id, order_no, quantity, amount, observed_at) -> None:
+    """누적 조회 수량·금액에서 이미 저장된 몫을 빼 새 체결만 저장한다."""
+    if not connection.in_transaction:
+        raise RuntimeError("체결 기록은 transaction 안에서 저장해야 합니다")
+    qty, recorded_amount = connection.execute(
+        "SELECT coalesce(sum(quantity),0), coalesce(sum(quantity * price),0) FROM fills WHERE order_id=?",
+        (order_id,),
+    ).fetchone()
+    if isinstance(amount, bool):
+        raise ValueError("누적 체결 금액이 유효하지 않습니다")
+    amount = float(amount)
+    if (isinstance(quantity, bool) or not isinstance(quantity, Integral) or quantity < qty
+            or not math.isfinite(amount) or amount < 0):
+        raise ValueError("누적 체결 정보가 유효하지 않습니다")
+    delta = quantity - qty
+    if delta == 0:
+        if not math.isclose(amount, recorded_amount, rel_tol=0, abs_tol=0.01):
+            raise ValueError("기록된 누적 체결 금액과 다릅니다")
+        return
+    delta_amount = amount - recorded_amount
+    if delta_amount <= 0:
+        raise ValueError("신규 체결 금액이 유효하지 않습니다")
+    record_fill(connection, order_id, order_no, {
+        "fill_seq": str(quantity), "quantity": delta, "price": delta_amount / delta,
+        "filled_at": observed_at.isoformat(),
+    })
+
+
 def fills_for_run(connection, run_id: str) -> list[dict]:
     rows = connection.execute(
         "SELECT f.*, p.ticker, p.side FROM fills f JOIN orders o ON f.order_id=o.id "
@@ -225,6 +269,22 @@ def fills_for_run(connection, run_id: str) -> list[dict]:
         (run_id,),
     )
     return [dict(row) for row in rows]
+
+
+def filled_quantity_for_plan(connection, plan_id: str) -> int:
+    """신규와 정정 주문번호가 달라져도 같은 계획의 체결 수량을 합산한다."""
+    return connection.execute(
+        "SELECT coalesce(sum(f.quantity), 0) FROM fills f JOIN orders o ON f.order_id=o.id "
+        "WHERE o.plan_id=? AND o.kind IN ('new','revise')", (plan_id,),
+    ).fetchone()[0]
+
+
+def run_has_order_requests(connection, run_id: str) -> bool:
+    """주문 요청이 한 건이라도 있었다면 장 마감 후 건너뜀과 실패를 구분한다."""
+    return connection.execute(
+        "SELECT 1 FROM orders o JOIN order_plans p ON o.plan_id=p.plan_id WHERE p.run_id=? LIMIT 1",
+        (run_id,),
+    ).fetchone() is not None
 
 
 def save_snapshot(connection, run_id: str, captured_at: datetime, account) -> None:
@@ -241,6 +301,22 @@ def save_snapshot(connection, run_id: str, captured_at: datetime, account) -> No
     )
 
 
+def initial_positions(connection, run_id: str) -> dict[str, int] | None:
+    """첫 잔고 스냅샷만 복원한다. 기록이 아예 없으면 None, 현금만 있으면 빈 dict다."""
+    rows = connection.execute(
+        "SELECT captured_at,ticker,quantity FROM snapshots WHERE run_id=? ORDER BY snapshot_id",
+        (run_id,),
+    ).fetchall()
+    if not rows:
+        return None
+    positions = {}
+    for captured_at, ticker, quantity in rows:
+        if captured_at != rows[0][0] or ticker is None or ticker in positions:
+            break
+        positions[ticker] = quantity
+    return positions
+
+
 def record_reconciliation(connection, run_id: str, checked_at: datetime, differences: list) -> None:
     connection.execute(
         "INSERT INTO reconciliations (run_id, checked_at, differences, status, resolved_note) VALUES (?, ?, ?, ?, ?)",
@@ -249,18 +325,83 @@ def record_reconciliation(connection, run_id: str, checked_at: datetime, differe
     )
 
 
-def daily_order_usage(connection, day: date) -> tuple[int, set[str]]:
-    # ISO 시각을 한국 날짜로 환산한다 (UTC 기록도 KST 하루 건수에 포함).
+def record_recovery_check(connection, run_id: str, checked_at: datetime, differences: list) -> None:
+    """반복 복원 시 미해결 잔고 차이 하나를 갱신하고, 일치하면 해결 상태로 기록한다."""
+    if differences:
+        row = connection.execute(
+            "SELECT reconciliation_id FROM reconciliations WHERE run_id=? AND status='open' "
+            "ORDER BY reconciliation_id DESC LIMIT 1", (run_id,),
+        ).fetchone()
+        if row is not None:
+            connection.execute(
+                "UPDATE reconciliations SET checked_at=?, differences=? WHERE reconciliation_id=?",
+                (checked_at.isoformat(), json.dumps(differences, ensure_ascii=False, allow_nan=False), row[0]),
+            )
+            return
+    else:
+        connection.execute(
+            "UPDATE reconciliations SET status='resolved', resolved_note='재시작 복원 후 잔고 일치' "
+            "WHERE run_id=? AND status='open'", (run_id,),
+        )
+    record_reconciliation(connection, run_id, checked_at, differences)
+
+
+def daily_order_usage(connection, day: date, *, same_plan_id=None) -> tuple[int, set[str]]:
+    # 같은 계획의 정정에서도 건수는 모두 세고, 중복 종목 검사에서만 해당 계획을 제외한다.
     rows = connection.execute(
-        "SELECT p.ticker FROM orders o JOIN order_plans p ON o.plan_id=p.plan_id "
+        "SELECT p.ticker,p.plan_id FROM orders o JOIN order_plans p ON o.plan_id=p.plan_id "
         "WHERE date(o.requested_at, '+9 hours')=? OR date(o.requested_at) IS NULL", (day.isoformat(),),
     ).fetchall()
-    return len(rows), {row[0] for row in rows}
+    return len(rows), {row[0] for row in rows if row[1] != same_plan_id}
+
+
+def pending_order_plans(connection) -> list[dict]:
+    rows = connection.execute(
+        "SELECT p.* FROM order_plans p WHERE p.status='sent' OR EXISTS ("
+        "SELECT 1 FROM orders o WHERE o.plan_id=p.plan_id AND "
+        "(o.status IN ('requested','unknown') OR (o.status='accepted' AND p.status!='done'))) "
+        "ORDER BY p.run_id, p.plan_id"
+    )
+    return [dict(row) for row in rows]
 
 
 def has_unresolved_orders(connection) -> bool:
-    # 3주차 자동 복원 전까지는 미확정 요청이나 종료되지 않은 접수 주문이 있으면 중단한다.
+    return bool(pending_order_plans(connection))
+
+
+def interrupted_unreconciled_runs(connection) -> set[str]:
+    # 중단되거나 실패한 실행의 주문을 나중에 정리해도 잔고 대조가 남을 수 있다.
+    return {row[0] for row in connection.execute(
+        "SELECT r.run_id FROM runs r WHERE r.job='rebalance' AND r.status='failed' "
+        "AND EXISTS (SELECT 1 FROM orders o JOIN order_plans p ON o.plan_id=p.plan_id "
+        "WHERE p.run_id=r.run_id AND (r.skip_reason='INTERRUPTED_PREVIOUS_RUN' OR o.status='accepted')) "
+        "AND NOT EXISTS (SELECT 1 FROM reconciliations c WHERE c.run_id=r.run_id AND c.status='resolved')"
+    )}
+
+
+def needs_order_recovery(connection) -> bool:
+    return has_unresolved_orders(connection) or bool(interrupted_unreconciled_runs(connection))
+
+
+def orders_for_plan(connection, plan_id: str) -> list[dict]:
+    return [dict(row) for row in connection.execute(
+        "SELECT * FROM orders WHERE plan_id=? ORDER BY id", (plan_id,),
+    )]
+
+
+def order_number_used(connection, day: date, order_no: str) -> bool:
+    # 증권사 주문번호는 날짜별로 재사용될 수 있으므로 한국 날짜도 비교한다.
     return connection.execute(
-        "SELECT 1 FROM orders o JOIN order_plans p ON o.plan_id=p.plan_id "
-        "WHERE o.status IN ('requested','unknown') OR (o.status='accepted' AND p.status!='done') LIMIT 1"
+        "SELECT 1 FROM orders WHERE order_no=? AND "
+        "(date(requested_at,'+9 hours')=? OR date(requested_at) IS NULL) LIMIT 1",
+        (order_no, day.isoformat()),
     ).fetchone() is not None
+
+
+def fail_interrupted_runs(connection, current_run_id: str, finished_at: datetime) -> int:
+    """실행 잠금을 새로 얻은 프로세스가 종료되지 못한 이전 리밸런싱 기록을 정리한다."""
+    return connection.execute(
+        "UPDATE runs SET status='failed', finished_at=?, skip_reason='INTERRUPTED_PREVIOUS_RUN' "
+        "WHERE job='rebalance' AND status='running' AND run_id!=?",
+        (finished_at.isoformat(), current_run_id),
+    ).rowcount

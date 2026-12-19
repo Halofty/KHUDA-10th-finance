@@ -63,6 +63,30 @@ def test_default_settings_match_operations(tmp_path, monkeypatch):
     assert daily.fee.sum() == 0
 
 
+def test_shared_candidate_file_filters_research_and_operations(tmp_path):
+    settings = yaml.safe_load(MOCK.read_text(encoding="utf-8"))
+    strategy = settings["strategy"]
+    excluded = strategy["tickers"][0]
+    candidates = tmp_path / "candidates.csv"
+    prices = backtest.read_prices(PRICES)[strategy["tickers"]]
+    pd.DataFrame([{"as_of": day.date().isoformat(), "ticker": ticker,
+                   "passes": ticker != excluded, "megacap_weight": 0.1}
+                  for day in prices.index for ticker in strategy["tickers"]]).to_csv(candidates, index=False)
+    strategy["candidates_file"] = str(candidates)
+    config = tmp_path / "settings.yaml"
+    config.write_text(yaml.safe_dump(settings), encoding="utf-8")
+    backtest.main(["--settings", str(config), "--prices", str(PRICES), "--output", str(tmp_path)])
+    actual = pd.read_csv(tmp_path / "targets.csv", dtype={"ticker": str},
+                         parse_dates=["as_of", "execution_date"])
+    assert actual.loc[actual.ticker == excluded, "target_weight"].eq(0).all()
+    service = KisServices("demo", settings, broker=object())
+    for day, rows in actual.groupby("execution_date"):
+        market = {"prices": prices.loc[prices.index < day]}
+        expected = service.target_weights(market, day.date(), settings)
+        pd.testing.assert_frame_equal(rows.reset_index(drop=True),
+                                      expected.sort_values("ticker").reset_index(drop=True), check_dtype=False)
+
+
 @pytest.mark.parametrize("invalid", [
     {"version": "wrong-version"},
     {"tickers": ["091160", "091160"]},
