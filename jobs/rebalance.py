@@ -37,7 +37,7 @@ import yaml
 
 from khuda_quant.execution.risk_gate import check_order, estimated_amount, integer, money, valid_ticker
 from khuda_quant.market_day import is_trading_day, parse_order_window
-from khuda_quant.reporting.notifier import Notifier
+from khuda_quant.reporting.notifier import Notifier, format_order_number
 from khuda_quant.store import db
 from khuda_quant.store.locking import execution_lock
 
@@ -210,8 +210,10 @@ class _Run:
     def now(self):
         return _local_now(self.clock)
 
-    def account(self, *, snapshot=False):
-        account = _account(self.services.account(tuple(row["ticker"] for row in self.targets)))
+    def account(self, *, snapshot=False, ticker=None):
+        # 계획·스냅샷에는 기존 계좌 기준을 사용하고, 주문 직전에는 지정한 종목의 가용 금액을 조회한다.
+        tickers = (ticker,) if ticker is not None else tuple(row["ticker"] for row in self.targets)
+        account = _account(self.services.account(tickers))
         if snapshot:
             with db.transaction(self.connection):
                 db.save_snapshot(self.connection, self.run_id, self.now(), account)
@@ -302,7 +304,7 @@ class _Run:
         if recheck:
             try:
                 # 해당 종목의 실제 주문 가능 금액과 매도 가능 주 수를 다시 조회한다.
-                account = _account(self.services.account((plan["ticker"],)))
+                account = self.account(ticker=plan["ticker"])
             except Exception:
                 self.notifier.send("error", "정정 차단 RETRY_ACCOUNT_UNAVAILABLE")
                 return False
@@ -330,7 +332,8 @@ class _Run:
             return
         # 실제 요청 바로 전에 시간·잔고·현재가·누적 주문 건수·STOP을 다시 확인한다.
         _check_window(self.settings, self.now(), self.day)
-        if self.gate([plan], self.account(), fresh=True):
+        account = self.account(ticker=plan["ticker"] if plan["side"] == "buy" else None)
+        if self.gate([plan], account, fresh=True):
             raise StopRun("ORDER_GATE_BLOCKED", "failed")
         _check_window(self.settings, self.now(), self.day)
         if os.path.lexists(self.stop_path):
@@ -500,6 +503,27 @@ class _Run:
         self.reconcile(before)
 
 
+def unresolved_alert(connection, reason, notifier):
+    """미완료 계획의 DB 기록만 사용해 운영자가 추가로 확인할 항목을 표시한다."""
+    lines = [reason]
+    try:
+        for plan in db.pending_order_plans(connection):
+            filled = db.filled_quantity_for_plan(connection, plan["plan_id"])
+            remaining = max(0, plan["quantity"] - filled)
+            order_no = next((order["order_no"] for order in reversed(db.orders_for_plan(connection, plan["plan_id"]))
+                             if order["kind"] in ("new", "revise") and order["status"] == "accepted"), None)
+            reference = format_order_number(order_no, getattr(notifier, "environ", None))
+            ticker = plan["ticker"] if valid_ticker(plan["ticker"]) else "종목코드 확인 필요"
+            side = "매수" if plan["side"] == "buy" else "매도"
+            lines.append(f"{ticker} {side} {plan['quantity']}주 중 {filled}주 체결 기록, "
+                         f"{remaining}주 미확인. 주문번호 {reference} → HTS에서 확인·취소")
+    except Exception as error:
+        # DB 조회가 실패해도 기존 장애 사유와 이미 확인한 내용은 전달한다.
+        logging.warning("미완료 주문 알림 조회 실패: %s", type(error).__name__)
+        lines.append("미완료 주문 DB 조회 실패 → HTS에서 확인")
+    return "\n".join(lines)
+
+
 def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="paper", mode="plan",
                   confirm_live=False, execution_date=None, clock=kst_now, notifier=None) -> RunResult:
     if env not in KIS_ENV or mode not in ("plan", "trade", "settle"):
@@ -520,21 +544,29 @@ def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="pap
             with db.transaction(connection):
                 db.start_run(connection, run_id, started)
                 db.finish_run(connection, run_id, "locked", started, "EXECUTION_LOCKED")
-            notifier.send("skip", "EXECUTION_LOCKED")
+            if mode != "settle":
+                notifier.send("skip", "EXECUTION_LOCKED")
             return RunResult(run_id, "locked", "EXECUTION_LOCKED")
         with db.transaction(connection):
-            db.fail_interrupted_runs(connection, run_id, started)
+            interrupted = db.fail_interrupted_runs(connection, run_id, started)
             db.start_run(connection, run_id, started)
         status, reason = "ok", None
         run = _Run(connection, run_id, day, settings, services, notifier, stop_path, clock)
         try:
-            if not is_trading_day(day):
+            if interrupted:
+                notifier.send("error", f"INTERRUPTED_PREVIOUS_RUN 이전 실행 {interrupted}건 강제 종료 확인")
+            # settle은 신규 주문 없이 이전 거래일의 기록과 잔량을 확인하는 작업이다.
+            if mode != "settle" and not is_trading_day(day):
                 raise StopRun("NON_TRADING_DAY")
-            methods = ["refresh_prices", "target_weights", "account", "order_plans"]
-            if mode != "plan":
-                methods += ["quote", "place", "track", "reconcile"]
-                if mode == "settle" or not callable(getattr(services, "recover", None)):
-                    methods.append("settle")
+            if mode == "settle":
+                methods = ["settle"] if db.needs_order_recovery(connection) else []
+            else:
+                methods = ["refresh_prices", "target_weights", "account", "order_plans"]
+                if mode == "trade":
+                    methods += ["quote", "place", "track", "reconcile"]
+                    if not callable(getattr(services, "recover", None)):
+                        methods.append("settle")
+            if mode != "plan" and methods:
                 if getattr(services, "broker_env", None) != KIS_ENV[env]:
                     raise StopRun("BROKER_ENV_MISMATCH", "failed")
             if any(not callable(getattr(services, name, None)) for name in methods):
@@ -554,7 +586,8 @@ def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="pap
             db.finish_run(connection, run_id, status, run.now(), reason)
         finally:  # DB에 쓸 수 없어도 알림은 보낸다
             if status != "ok":
-                notifier.send("error" if status == "failed" else "skip", reason)
+                notifier.send("error" if status == "failed" else "skip",
+                              unresolved_alert(connection, reason, notifier))
         return RunResult(run_id, status, reason)
 
 
@@ -613,7 +646,10 @@ def main(argv=None, *, services=None):
         if services is None:
             from khuda_quant.kis.services import KisServices  # --input 검증에는 KIS·시세 모듈이 필요 없다
             try:
-                services = KisServices(KIS_ENV[args.env], settings)
+                if args.mode == "settle":
+                    services = KisServices(KIS_ENV[args.env], settings, settle_only=True)
+                else:
+                    services = KisServices(KIS_ENV[args.env], settings)
             except ValueError as exc:
                 parser.error(str(exc))
         db_path = args.db or ROOT / "data" / f"operations-{args.env}.sqlite3"
@@ -622,7 +658,7 @@ def main(argv=None, *, services=None):
                            stop_path=ROOT / "STOP", env=args.env, mode=args.mode, confirm_live=args.confirm_live,
                            execution_date=day, notifier=notifier)
     print(f"run_id={result.run_id} status={result.status} reason={result.reason or '-'}")
-    return 0 if result.status == "ok" else 1
+    return 0 if result.status == "ok" or (args.mode == "settle" and result.status == "locked") else 1
 
 
 if __name__ == "__main__":
