@@ -123,13 +123,15 @@ def _num(value) -> int:
 
 
 def parse_orders(rows: pd.DataFrame) -> list[dict]:
-    # 일별 주문체결 output1 → 주문별 상태. 취소 주문은 원주문과 별도 행으로 나온다(orig_order_no가 채워짐)
+    # 일별 주문체결 output1 → 주문별 상태. 정정·취소 주문은 원주문과 별도 행으로 나온다(orig_order_no가 채워짐)
+    # 신규 주문의 원주문번호는 빈 값이 아니라 "0000000000"으로 온다 (12/19 모의에서 확인) → ""로 맞춘다
     if rows.empty:
         return []
     orders = []
     for _, r in rows.iterrows():
         order = {
-            "order_no": r["odno"], "org_no": r["ord_gno_brno"], "orig_order_no": r["orgn_odno"],
+            "order_no": r["odno"], "org_no": r["ord_gno_brno"],
+            "orig_order_no": r["orgn_odno"] if r["orgn_odno"].strip("0") else "",
             "ticker": r["pdno"], "side": SIDE_NAME[r["sll_buy_dvsn_cd"]],
             "qty": _num(r["ord_qty"]), "filled_qty": _num(r["tot_ccld_qty"]), "filled_amt": _num(r["tot_ccld_amt"]),
             "remaining_qty": _num(r["rmn_qty"]), "cancelled_qty": _num(r["cncl_cfrm_qty"]),
