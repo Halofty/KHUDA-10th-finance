@@ -98,7 +98,7 @@ with closing(connect("data/operations.sqlite3")) as connection:
 | `account(tickers)` | `positions`·`sellable`(티커별 정수 주), `cash_available`(계좌의 보수적인 주문 가능 금액), `market_values`(티커별 평가액) | 주문 |
 | `order_plans(targets, market, account, settings, side=None)` | `ticker, side`(`buy`/`sell`), `quantity`, `limit_price`(시장가면 NULL) 표. `side='buy'` 재호출은 매수만 산출 | 데이터 |
 | `quote(ticker)`, `place(plan)` | 최신 거래 가능 정보, 요청 응답 `status`, `order_no` | 주문 |
-| `track(connection, plan_id, order_id, order_no, plan, policy)` | `{complete: bool, fills: [...]}`. 체결은 `fill_seq, quantity, price, filled_at`; 취소/정정 요청 기록은 `db` 함수 사용. `complete`는 잔여 주문이 종료됐음을 의미 | 주문 |
+| `track(connection, plan_id, order_id, order_no, plan, policy, may_revise)` | `{complete: bool, fills: [...]}`. 체결은 `fill_seq, quantity, price, filled_at`; 취소/정정 요청 기록은 `db` 함수 사용. `complete`는 잔여 주문이 종료됐음을 의미. `may_revise()`는 정정을 보내기 직전에 부르고 거짓이면 취소 | 주문 |
 | `reconcile(before, after, fills)` | 잔고 차이 목록(일치 시 `[]`) | 데이터 |
 
 `--env paper/live`와 KIS 내부 `demo/real`은 `Services.broker_env`로 대응한다.
