@@ -7,7 +7,7 @@
 
 - **연결은 끝났다.** `jobs/rebalance.py`가 어댑터(`kis/services.py`)를 통해 실제 모듈을 부르고, KIS 대역으로 매도 → 매수 → 대조까지 성공한다.
 - **실제 KIS 모의 계좌로는 전체 흐름을 아직 돌리지 않았다.** 12/2에 확인한 것은 1주 주문·체결·정정·취소다.
-- 모의 계좌 실행 전에 볼 것은 2개(A1, A2), 실전 전에 필요한 것은 10개(B1~B10)다.
+- 모의 계좌 실행 전에 볼 것은 2개(A1, A2), 실전 전에 필요한 것은 9개(B2~B10)다.
 - 전략은 연결 시험용 momentum이다. 확정 전략·종목·한도는 `config/settings.yaml`에 아직 없다.
 
 ## 2. 흐름과 구현 현황
@@ -31,7 +31,7 @@
 | 주문 계획 | `execution/order_planner.py` | 데이터 | 됨 | 연결 | C2 |
 | 사전 점검 | `execution/risk_gate.py` | 운영 | iNAV 확인 없음 | 연결 | B3 |
 | 주문·정정·취소 | `kis/client.py`, `kis/kis_broker.py` | 주문 | 됨 | 모의 (1주) | |
-| 체결 확인 | `execution/fill_tracker.py` | 주문 | 됨 | 연결 | B1 |
+| 체결 확인 | `execution/fill_tracker.py` | 주문 | 됨 | 연결 | B10 |
 | 실행 순서 | `jobs/rebalance.py` | 운영 | 됨 | 연결 | A2, B2, B4, B5 |
 | 연결 어댑터 | `kis/services.py` | 주문 | 됨 | 연결 | C6 |
 | 사후 대조 | `execution/reconcile.py` | 데이터 | 됨 | 연결 | |
@@ -42,7 +42,7 @@
 ## 3. 확인한 방법과 결과
 
 ```bash
-uv run python -m pytest -q     # 222개 통과, 예상 실패(xfail) 3개
+uv run python -m pytest -q     # 240개 통과, 예상 실패(xfail) 3개
 ```
 
 연결 테스트(`tests/test_services.py`)는 시험용 설정 `tests/fixtures/momentum_mock.yaml`을 그대로 읽는다.
@@ -80,7 +80,7 @@ A2는 첫 주문이 `fill_wait_sec`(3분) 안에 전량 체결되면 나타나�
 
 | 번호 | 내용 | 증상 | 할 일 | 담당 |
 | --- | --- | --- | --- | --- |
-| B1 | 체결 대기 중 조회 실패를 처리하지 않음 | 조회가 한 번만 실패해도 `INTERNAL_ERROR`로 멈추고, **미체결 주문이 취소되지 않은 채 남음** | `fill_tracker.track`에서 조회 실패는 다음 주기에 다시 조회 | 주문 |
+| B1 | (완료) 체결 대기 중 조회 실패 | 실패하면 다음 주기에 다시 조회하고, 계속 실패하면 취소한다. KIS 호출은 10초가 넘으면 응답 없음으로 처리 | 정정·취소 자체가 거절되거나 응답이 없으면 미체결이 남을 수 있음 (B10) | 주문 |
 | B2 | `best_limit`(최유리지정가)을 거부 | 전략팀이 정한 방식으로 trade를 시작할 수 없음. 지금은 `market`만 가능 | `rebalance.py`의 `_check_policy`에서 허용 | 운영 |
 | B3 | 첫 주문 전에 iNAV ±0.5%를 확인하지 않음 | 괴리 1%에서도 주문이 나감 (정정 직전에는 확인함) | `risk_gate.check_order`에서 `quote["nav_gap"]` 확인 | 운영 |
 | B4 | 한 종목이 미체결이면 나머지 주문도 중단 | 전략팀 답변은 "취소하고 현금 보유" (`strategy-requirements.md` 8-4) | 취소가 확정된 미체결은 다음 주문으로 계속 | 운영 |
