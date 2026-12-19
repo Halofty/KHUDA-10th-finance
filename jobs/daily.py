@@ -33,14 +33,22 @@ def scheduled_today(day):
 
 
 def expected_positions(connection):
-    """가장 최근 리밸런싱의 주문 전 수량에 해당 실행의 체결만 한 번 반영한다."""
-    # 계획 실행의 잔고 조회는 대조 기준을 바꾸지 않는다. 일부 체결 뒤 실패한 trade도 포함한다.
-    last = connection.execute(
-        "SELECT s.run_id FROM snapshots s JOIN runs r ON s.run_id=r.run_id WHERE r.job='rebalance' "
-        "AND (EXISTS (SELECT 1 FROM order_plans p JOIN orders o ON p.plan_id=o.plan_id WHERE p.run_id=r.run_id) "
-        "OR EXISTS (SELECT 1 FROM reconciliations c WHERE c.run_id=r.run_id)) "
-        "ORDER BY s.snapshot_id DESC LIMIT 1"
-    ).fetchone()
+    """주문 전 수량에 해당 실행의 체결만 한 번 반영한다."""
+    # B12. 주문 요청이 있는 실행을 우선한다. 일부 체결 후 실패한 실행도 포함한다.
+    # 주문 기록이 없으면 대조한 리밸런싱 잔고를 우선하고, 그 기록도 없으면 최근 잔고를 쓴다.
+    last = connection.execute("""
+        SELECT s.run_id
+        FROM snapshots AS s
+        JOIN runs AS r ON r.run_id = s.run_id
+        WHERE r.job = 'rebalance'
+        ORDER BY CASE
+            WHEN EXISTS (SELECT 1 FROM order_plans AS p JOIN orders AS o ON o.plan_id = p.plan_id
+                         WHERE p.run_id = s.run_id) THEN 2
+            WHEN EXISTS (SELECT 1 FROM reconciliations AS c WHERE c.run_id = s.run_id) THEN 1
+            ELSE 0
+        END DESC, s.snapshot_id DESC
+        LIMIT 1
+    """).fetchone()
     if last is None:
         return None  # 이전 기록이 없다는 뜻이다. 보유 0주와 구분한다.
     run_id = last[0]

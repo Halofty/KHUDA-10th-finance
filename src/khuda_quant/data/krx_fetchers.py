@@ -61,18 +61,22 @@ def megacap_weight(pdf):
     return total / 100
 
 
-def turnover_sessions(sessions, as_of=None):
-    """신호 기준일 뒤의 거래일이 후보 선정에 들어가지 않도록 확인한다."""
+def turnover_sessions(sessions, as_of):
+    """C9. 후보 선정에 신호 기준일 이후의 거래대금이 섞이지 않게 한다."""
     expected = pd.DatetimeIndex(pd.to_datetime(sessions))
     if expected.empty or expected.hasnans or expected.has_duplicates:
         raise ValueError("중복 없는 예상 거래일 목록이 필요합니다.")
-    if as_of is not None and (expected > pd.Timestamp(date.fromisoformat(str(as_of)))).any():
-        latest = expected.max().date()
-        raise ValueError(f"거래대금 집계일 {latest}이 기준일 {as_of}보다 늦습니다.")
+    cutoff = pd.Timestamp(as_of)
+    if pd.isna(cutoff):
+        raise ValueError("거래대금 검증에 신호 기준일이 필요합니다.")
+    future = expected[expected > cutoff]
+    if not future.empty:
+        dates = ", ".join(future.sort_values().strftime("%Y-%m-%d"))
+        raise ValueError(f"신호 기준일 {cutoff:%Y-%m-%d} 이후의 거래일이 포함됐습니다: {dates}")
     return expected
 
 
-def verify_turnover(daily, sessions, minimum_won, statistic, *, as_of=None):
+def verify_turnover(daily, sessions, minimum_won, statistic, as_of):
     """팀이 정한 거래일·집계 방식·하한을 받아 거래대금을 검증한다."""
     expected = turnover_sessions(sessions, as_of)
     traded = daily["traded_value"].reindex(expected)

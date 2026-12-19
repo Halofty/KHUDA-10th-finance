@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pandas as pd
 
-from khuda_quant.data.krx_fetchers import KrxFetcher, megacap_weight, read_vkospi, turnover_sessions, verify_turnover
+from khuda_quant.data.krx_fetchers import (
+    KrxFetcher, megacap_weight, read_vkospi, turnover_sessions, verify_turnover,
+)
 
 
 def main():
@@ -21,8 +23,9 @@ def main():
     tickers = pd.read_csv(args.etfs, dtype={"ticker": str})["ticker"]
     if tickers.empty or tickers.duplicated().any() or not tickers.str.fullmatch(r"[A-Z0-9]{6}", na=False).all():
         parser.error("후보 파일에는 중복이나 누락 없이 6자리 ticker가 필요합니다.")
+    # C9. 기준일을 넘긴 거래일이 있으면 KRX에 접속하거나 파일을 쓰기 전에 중단한다.
     try:
-        sessions = turnover_sessions(pd.read_csv(args.sessions)["date"], args.as_of)
+        sessions = turnover_sessions(pd.read_csv(args.sessions, dtype={"date": str})["date"], args.as_of)
     except (ValueError, KeyError) as error:
         parser.error(str(error))
     fetcher = KrxFetcher()
