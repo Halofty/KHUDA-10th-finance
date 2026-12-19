@@ -1,3 +1,9 @@
-# Type=oneshot
-# ExecCondition: python -m khuda_quant.market_day daily (거래일만 판단, 시간대 제한 없음 → 보충 실행도 그날 안에서 동작)
-# ExecStart: jobs/daily.py --env paper, EnvironmentFile=-@PROJECT@/.env
+[Unit]
+Description=KHUDA daily reconciliation and reporting
+
+[Service]
+Type=oneshot
+WorkingDirectory=@PROJECT@
+EnvironmentFile=-@PROJECT@/.env
+ExecCondition="@PROJECT@/.venv/bin/python" -m khuda_quant.market_day daily --env paper
+ExecStart="@PROJECT@/.venv/bin/python" -m jobs.daily --env paper
