@@ -26,8 +26,8 @@ class FakeBroker:
         o = self.orders[order_no]
         steps = self.script.get(order_no, [0])
         o["filled"] = max(o["filled"], min(steps.pop(0) if len(steps) > 1 else steps[0], o["qty"] - o["closed"]))
-        return {"order_no": order_no, "org_no": "91252", "ticker": "069500", "filled_qty": o["filled"], "filled_amt": o["filled"] * PRICE,
-                "remaining_qty": o["qty"] - o["filled"] - o["closed"], "cancelled_qty": o["closed"]}
+        return {"order_no": order_no, "org_no": "91252", "ticker": "069500", "qty": o["qty"], "filled_qty": o["filled"], "filled_amt": o["filled"] * PRICE,
+                "remaining_qty": o["qty"] - o["filled"] - o["closed"], "cancelled_qty": o["closed"], "rejected_qty": 0}
 
     def _close(self, op, order_no, new_no):
         self.calls.append(op)
@@ -79,7 +79,7 @@ def setup(tmp_path):
 def run(setup, broker, policy=POLICY, start=START, org_no=None):
     connection, plan_id, order_id = setup
     clock = Clock(start)
-    report = track(broker, connection, plan_id, order_id, "N1", policy, DEADLINE, org_no=org_no, clock=clock, sleep=clock.sleep)
+    report = track(broker, connection, plan_id, order_id, "N1", policy, DEADLINE, may_revise=lambda: True, org_no=org_no, clock=clock, sleep=clock.sleep)
     kinds = [tuple(r) for r in connection.execute("SELECT kind, status FROM orders ORDER BY id")]
     return report, kinds, clock
 
@@ -213,7 +213,7 @@ def test_error_right_after_revise_cancels_the_new_order(setup):
 
 def row(order_no, orig="", qty=10, filled=0, left=0, cancelled=0):
     return {"order_no": order_no, "org_no": "91252", "orig_order_no": orig, "qty": qty, "filled_qty": filled,
-            "filled_amt": filled * PRICE, "remaining_qty": left, "cancelled_qty": cancelled}
+            "filled_amt": filled * PRICE, "remaining_qty": left, "cancelled_qty": cancelled, "rejected_qty": 0}
 
 
 class ListBroker:

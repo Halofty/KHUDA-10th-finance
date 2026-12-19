@@ -56,7 +56,7 @@ class Services(Protocol):
     def order_plans(self, targets, market, account, settings, *, side=None): ...
     def quote(self, ticker): ...
     def place(self, plan): ...
-    def track(self, connection, plan_id, order_id, order_no, plan, policy): ...
+    def track(self, connection, plan_id, order_id, order_no, plan, policy, may_revise): ...
     def settle(self, connection, *, cancel): ...
     def reconcile(self, before, after, fills): ...
 
@@ -274,6 +274,11 @@ class _Run:
             blocked |= bool(reasons)
         return blocked
 
+    def may_revise(self):
+        # 정정도 새 주문이므로 STOP과 하루 한도를 다시 본다. gate는 같은 종목을 중복으로 막아 여기에 쓸 수 없다.
+        count, _ = db.daily_order_usage(self.connection, self.day)
+        return not os.path.lexists(self.stop_path) and count < self.settings["max_daily_orders"]
+
     def submit(self, plan):
         if plan["quantity"] == 0:
             return
@@ -307,7 +312,8 @@ class _Run:
             # 자동 재전송하지 않는다. 접수 여부는 멈추기 전에 settle이 KIS에서 확인한다.
             raise StopRun("ORDER_UNKNOWN" if status == "unknown" else "ORDER_REJECTED", "failed")
         self.notifier.send("order", f'{plan["ticker"]} {plan["side"]} 요청 접수')
-        report = self.services.track(self.connection, plan["plan_id"], order_id, order_no, dict(plan), self.settings["execution"])
+        report = self.services.track(self.connection, plan["plan_id"], order_id, order_no, dict(plan),
+                                     self.settings["execution"], self.may_revise)
         if not isinstance(report, Mapping) or type(report.get("complete")) is not bool:
             raise StopRun("FILL_REPORT_INVALID", "failed")
         with db.transaction(self.connection):

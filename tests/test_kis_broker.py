@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from khuda_quant.kis import kis_broker
 from khuda_quant.kis.kis_broker import parse_holdings, parse_order, parse_orders, parse_positions, parse_quote
@@ -25,6 +26,14 @@ def test_holdings_include_sellable_quantity_and_value():
     assert parse_holdings(pd.DataFrame()) == {}
 
 
+@pytest.mark.parametrize("blank", [{"evlu_amt": ""}, {"evlu_amt": "0"}, {"ord_psbl_qty": ""}, {"hldg_qty": ""}])
+def test_blank_holdings_stop_instead_of_reading_zero(blank):
+    row = {"pdno": "005930", "hldg_qty": "3", "ord_psbl_qty": "0", "evlu_amt": "210000"}
+    assert parse_holdings(pd.DataFrame([row]))["005930"]["sellable"] == 0  # 공란이 아닌 0은 그대로 받는다
+    with pytest.raises(ValueError, match="005930"):
+        parse_holdings(pd.DataFrame([{**row, **blank}]))
+
+
 def test_order_response_keys_are_uppercase():
     output = pd.DataFrame([{"KRX_FWDG_ORD_ORGNO": "91252", "ODNO": "0000117057", "ORD_TMD": "150012"}])
     assert parse_order(output) == {"order_no": "0000117057", "org_no": "91252"}
@@ -42,7 +51,7 @@ def test_partial_fill_then_cancel_rows():
     original, cancel = parse_orders(rows)
     assert original == {"order_no": "0000117057", "org_no": "91252", "orig_order_no": "", "ticker": "069500",
                         "side": "buy", "qty": 10, "filled_qty": 4, "filled_amt": 140000,
-                        "remaining_qty": 0, "cancelled_qty": 6}
+                        "remaining_qty": 0, "cancelled_qty": 6, "rejected_qty": 0}
     assert cancel["orig_order_no"] == "0000117057"
 
 
