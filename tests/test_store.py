@@ -50,11 +50,11 @@ def record_fill(connection, order_id, *, order_no="0000123", fill_seq="1", quant
 
 
 def test_connect_creates_operational_tables(tmp_path):
-    # 없는 폴더에 DB를 처음 열어도 7개 테이블과 외래 키 검사가 준비되어야 한다.
+    # 없는 폴더에 DB를 처음 열어도 운영 테이블과 외래 키 검사가 준비되어야 한다.
     with closing(connect(tmp_path / "nested" / "operations.sqlite3")) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert tables == {
-            "runs", "targets", "order_plans", "orders", "fills", "snapshots", "reconciliations",
+            "runs", "targets", "order_plans", "orders", "fills", "snapshots", "reconciliations", "market_day_checks",
         }
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 
