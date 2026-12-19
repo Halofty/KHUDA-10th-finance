@@ -143,10 +143,11 @@ def test_call_marks_no_response_as_unknown():
     import requests
 
     def order_without_response():
-        raise requests.ConnectionError("reset")
+        raise requests.ConnectionError("Max retries exceeded with url: /x?CANO=50001234")
 
-    with pytest.raises(KisUnknown):
+    with pytest.raises(KisUnknown) as exc:
         call(order_without_response)
+    assert "50001234" not in str(exc.value)  # 이 메시지는 로그에 남는다
 
 
 def test_server_that_never_answers_times_out_as_unknown(home, monkeypatch):

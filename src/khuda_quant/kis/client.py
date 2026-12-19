@@ -154,7 +154,8 @@ def call(fn, **kwargs):
     try:
         result = fn(**kwargs)
     except requests.RequestException as e:  # 연결 끊김 등: 서버가 받았는지 알 수 없음
-        raise KisUnknown(f"{fn.__name__}: 응답 없음 ({e})") from e
+        # 예외 원문에는 요청 주소의 계좌번호(CANO)가 들어 있을 수 있어 종류만 남긴다
+        raise KisUnknown(f"{fn.__name__}: 응답 없음 ({type(e).__name__})") from e
     res = _last_response
     if res is None:
         raise KisError(f"{fn.__name__}: KIS 호출이 없었음 (connect()를 먼저 해야 함)")
