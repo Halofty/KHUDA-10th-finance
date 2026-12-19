@@ -84,3 +84,23 @@ def test_sell_uses_sellable_quantity_instead_of_cash(case):
     assert "INSUFFICIENT_POSITION" in check_order(**case)
     case["sellable_quantity"] = None
     assert "SELLABLE_UNKNOWN" in check_order(**case)
+
+
+@pytest.mark.parametrize(("gap", "reason"), [
+    ("0.005", None), ("-0.005", None), ("0.00501", "NAV_GAP_LIMIT"),
+    ("-0.00501", "NAV_GAP_LIMIT"), (None, "NAV_GAP_UNKNOWN"), (float("nan"), "NAV_GAP_UNKNOWN"),
+])
+def test_nav_gap_boundaries_for_buy_and_sell(case, gap, reason):
+    case["quote"]["nav_gap"] = gap
+    case["settings"]["execution"] = {"order_type": "best_limit", "max_nav_gap": "0.005"}
+    for side in ("buy", "sell"):
+        case["plan"]["side"] = side
+        assert check_order(**case) == ([reason] if reason else [])
+
+
+def test_etf_gap_and_invalid_limit_are_blocked(case):
+    case["settings"]["execution"] = {"order_type": "best_limit"}
+    assert "NAV_GAP_UNKNOWN" in check_order(**case)
+    case["quote"]["nav_gap"] = 0.001
+    case["settings"]["execution"]["max_nav_gap"] = -0.1
+    assert "NAV_LIMIT_INVALID" in check_order(**case)
