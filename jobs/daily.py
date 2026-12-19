@@ -40,11 +40,20 @@ def scheduled_today(day):
 
 
 def expected_positions(connection):
-    """가장 최근 리밸런싱의 주문 전 수량에 해당 실행의 체결만 한 번 반영한다."""
-    last = connection.execute(
-        "SELECT s.run_id FROM snapshots s JOIN runs r ON s.run_id=r.run_id "
-        "WHERE r.job='rebalance' ORDER BY s.snapshot_id DESC LIMIT 1"
-    ).fetchone()
+    """주문 전 수량에 해당 실행의 체결만 한 번 반영한다."""
+    # B12. 주문 요청이 있는 실행을 우선한다. 일부 체결 후 실패한 실행도 포함한다.
+    # 주문이 한 번도 없을 때만 기존처럼 가장 최근 리밸런싱 잔고를 쓴다.
+    last = connection.execute("""
+        SELECT s.run_id
+        FROM snapshots AS s
+        JOIN runs AS r ON r.run_id = s.run_id
+        WHERE r.job = 'rebalance'
+        ORDER BY (s.run_id IN (
+            SELECT p.run_id FROM order_plans AS p
+            JOIN orders AS o ON o.plan_id = p.plan_id
+        )) DESC, s.snapshot_id DESC
+        LIMIT 1
+    """).fetchone()
     if last is None:
         return None  # 이전 기록이 없다는 뜻이다. 보유 0주와 구분한다.
     run_id = last[0]

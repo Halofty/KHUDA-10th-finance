@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pandas as pd
 
-from khuda_quant.data.krx_fetchers import KrxFetcher, megacap_weight, read_vkospi, verify_turnover
+from khuda_quant.data.krx_fetchers import (
+    KrxFetcher, megacap_weight, read_vkospi, turnover_sessions, verify_turnover,
+)
 
 
 def main():
@@ -21,7 +23,11 @@ def main():
     tickers = pd.read_csv(args.etfs, dtype={"ticker": str})["ticker"]
     if tickers.empty or tickers.duplicated().any() or not tickers.str.fullmatch(r"[A-Z0-9]{6}", na=False).all():
         parser.error("후보 파일에는 중복이나 누락 없이 6자리 ticker가 필요합니다.")
-    sessions = pd.read_csv(args.sessions)["date"]
+    # C9. 기준일을 넘긴 거래일이 있으면 KRX에 접속하거나 파일을 쓰기 전에 중단한다.
+    try:
+        sessions = turnover_sessions(pd.read_csv(args.sessions, dtype={"date": str})["date"], args.as_of)
+    except ValueError as error:
+        parser.error(str(error))
     fetcher = KrxFetcher()
     tables = {
         "kospi200.csv": fetcher.index_daily(args.kospi200_code, args.start, args.end),
@@ -31,7 +37,7 @@ def main():
     for ticker in tickers:
         daily = fetcher.etf_daily(ticker, args.start, args.end)
         pdf = fetcher.etf_pdf(ticker, args.as_of)
-        amount, passed = verify_turnover(daily, sessions, args.minimum_won, args.statistic)
+        amount, passed = verify_turnover(daily, sessions, args.minimum_won, args.statistic, as_of=args.as_of)
         records.append((ticker, args.as_of, amount, passed, megacap_weight(pdf)))
         tables[f"{ticker}_daily.csv"] = daily
         tables[f"{ticker}_pdf.csv"] = pdf.rename_axis("ticker")
