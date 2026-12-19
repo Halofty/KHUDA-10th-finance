@@ -1,6 +1,6 @@
 # 주문 전 사전 점검 → 사유 목록 반환 (order_plans.gate_result에 기록)
 # - 긴급 정지 파일(STOP), 데이터 이상, 1일 주문 건수, 1회 주문 금액, 같은 종목 중복
-# - 거래 가능 여부: 거래정지 종목, 상·하한가 도달 종목은 주문하지 않음
+# - 거래 가능 여부: 거래정지, 상·하한가, ETF iNAV 괴리가 허용 범위를 벗어난 주문은 차단
 # 외부 호출 없이 계획 1건과 이미 조회한 시세·잔고·설정을 비교한다.
 # 반환 목록이 비어 있을 때만 통과하며, 이유 코드는 SQLite에 그대로 남길 수 있다.
 
@@ -43,6 +43,26 @@ def estimated_amount(plan: Mapping, quote: Mapping) -> Decimal:
     return price * int(plan["quantity"])
 
 
+def nav_gap_reasons(quote: Mapping, policy: Mapping, *, required=False) -> list[str]:
+    """ETF의 현재가/iNAV 괴리율을 같은 기준으로 최초 주문과 정정 전에 검사한다."""
+    if not (required or "nav_gap" in quote or "max_nav_gap" in policy
+            or policy.get("order_type") == "best_limit"):
+        return []  # iNAV가 없는 일반 주식/기존 오프라인 지정가 계획
+    try:
+        limit = money(policy.get("max_nav_gap", "0.005"))
+        if not 0 <= limit <= 1:
+            raise ValueError
+    except ValueError:
+        return ["NAV_LIMIT_INVALID"]
+    try:
+        gap = money(quote.get("nav_gap"))
+        if gap <= -1:
+            raise ValueError
+    except ValueError:
+        return ["NAV_GAP_UNKNOWN"]
+    return ["NAV_GAP_LIMIT"] if abs(gap) > limit else []
+
+
 def check_order(
     plan: Mapping, *, quote: Mapping | None, execution_date: date,
     settings: Mapping, stop_path: str | Path, data_problems: Collection[str] | None,
@@ -63,7 +83,8 @@ def check_order(
     if not valid_order:
         reasons.append("INVALID_ORDER")
     policy = settings.get("execution")
-    if isinstance(policy, Mapping) and policy.get("order_type") == "limit" and plan.get("limit_price") is None:
+    policy = policy if isinstance(policy, Mapping) else {}
+    if policy.get("order_type") == "limit" and plan.get("limit_price") is None:
         reasons.append("LIMIT_PRICE_MISSING")
     if valid_ticker(ticker) and ticker in seen_tickers:
         reasons.append("DUPLICATE_TICKER")
@@ -91,6 +112,8 @@ def check_order(
             reasons.append("TRADING_HALTED")
         elif quote.get("halted") is not False:
             reasons.append("TRADABILITY_UNKNOWN")
+        # 정정 주문과 동일한 기준을 적용한다. 매도 적용 범위가 확정되기 전에는 양쪽을 검사한다.
+        reasons.extend(nav_gap_reasons(quote, policy))
         try:
             current, lower, upper = (money(quote.get(key)) for key in ("price", "lower_limit", "upper_limit"))
             if not 0 < lower < upper or current <= 0:
