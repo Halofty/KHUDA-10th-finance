@@ -52,6 +52,13 @@ def test_blank_holdings_stop_instead_of_reading_zero(blank):
         parse_holdings(pd.DataFrame([{**row, **blank}]))
 
 
+@pytest.mark.parametrize("parse", [parse_holdings, parse_positions])
+@pytest.mark.parametrize("quantities", [("8", "2"), ("-1",)])
+def test_duplicate_or_negative_holdings_stop(parse, quantities):
+    with pytest.raises(ValueError):
+        parse(pd.DataFrame([{"pdno": "005930", "hldg_qty": q, "ord_psbl_qty": q, "evlu_amt": "70000"} for q in quantities]))
+
+
 def test_order_response_keys_are_uppercase():
     output = pd.DataFrame([{"KRX_FWDG_ORD_ORGNO": "91252", "ODNO": "0000117057", "ORD_TMD": "150012"}])
     assert parse_order(output) == {"order_no": "0000117057", "org_no": "91252"}
@@ -101,7 +108,7 @@ def test_order_lookup_keeps_recovery_identifiers_if_present():
     assert (row["order_date"], row["order_time"], row["order_kind"]) == ("20261221", "150305", "revise")
 
 
-def _quote(prpr="35200", nav="35000.00", stop="N", stat="00"):
+def _quote(prpr="35200", nav="35000.00", stop="N", stat="55"):
     etf = pd.DataFrame([{"stck_prpr": prpr, "nav": nav, "stck_llam": "24500", "stck_mxpr": "45500"}])
     stock = pd.DataFrame([{"temp_stop_yn": stop, "iscd_stat_cls_code": stat}])
     return parse_quote("069500", etf, stock, "2026-12-07")
@@ -117,6 +124,11 @@ def test_quote_shape_for_risk_gate():
 
 def test_quote_halted_by_temp_stop_or_status():
     assert _quote(stop="Y")["halted"] and _quote(stat="58")["halted"]
+
+
+@pytest.mark.parametrize("blank", [{"stop": ""}, {"stat": ""}, {"stat": None}, {"stop": "", "stat": ""}])
+def test_quote_with_blank_status_is_unknown_not_tradable(blank):
+    assert _quote(**blank)["halted"] is None
 
 
 def test_quote_without_nav_has_no_gap():

@@ -7,9 +7,9 @@
 # 구조
 # - KisBroker(env): client.connect(env)로 인증한 뒤 vendor 함수를 import한다 (import 전에 yaml이 있어야 하므로)
 # - 모든 vendor 호출은 client.call()로 한다 → 호출 간격 제한, 실패하면 KisError / 응답 없으면 KisUnknown
-# - positions(): 잔고 조회(종목별) → {종목코드: 보유 수량}. 당일 전량 매도한 0주 행은 뺀다
+# - positions(): 잔고 조회(종목별) → {종목코드: 보유 수량}. 당일 전량 매도한 0주 행은 뺀다. 음수·중복 종목이면 ValueError
 # - holdings(): 같은 조회에서 매도 가능 수량·평가금액까지 → {종목코드: {qty, sellable, value}} (kis/services.py가 쓴다)
-#     보유 종목에 공란이 있으면 ValueError
+#     보유 종목에 공란이 있거나 같은 종목이 두 줄이면 ValueError
 # - cash_available(ticker): 매수 가능 조회 → 미수 없이 살 수 있는 금액(nrcvb_buy_amt, 원)
 # - place(ticker, side, qty, order_type): 현금 주문 → {order_no, org_no}
 #     order_type: best_limit(최유리지정가, 전략팀 결정) | market(시장가). 둘 다 단가 "0"
@@ -18,6 +18,7 @@
 # - find_orders(ticker, side, day): 해당 거래일(date 또는 YYYYMMDD, 기본 당일)의 종목·매매구분 주문 전부 (정리 및 복원용)
 # - quote(ticker): 주문 직전 시세 → {ticker, date, price, nav, nav_gap, lower_limit, upper_limit, halted}
 #     ETF/ETN 현재가(etf_inquire_price)로 현재가·NAV(장중이면 iNAV)·상하한가, 주식 현재가(inquire_price)로 거래정지
+#     halted: True(정지) | False(거래 가능) | None(응답이 공란이라 모름 → risk_gate가 막음)
 #     nav_gap = 현재가 / NAV - 1. ±0.5% 넘으면 주문 안 함(전략팀 8-3)은 risk_gate가 판단
 # - revise(order_no, org_no, order_type): 잔량 전부를 최유리지정가로 정정 (= 취소 후 재주문) → 정정 주문의 {order_no, org_no}
 # - cancel(order_no, org_no): 잔량 전부 취소 → 취소 주문의 {order_no, org_no}
@@ -34,7 +35,7 @@ import pandas as pd
 
 from khuda_quant.kis import client
 
-HALTED_STATUS = "58"  # 주식 현재가 iscd_stat_cls_code 58: 거래정지 (KIS 문서 기준, 모의에서 확인 전)
+HALTED_STATUS = "58"  # 주식 현재가 iscd_stat_cls_code 58: 거래정지 (KIS 문서 기준). 정상 종목은 55·57로 온다 (12/19 모의에서 확인)
 ORD_DVSN = {"best_limit": "03", "market": "01"}
 SIDE_CODE = {"sell": "01", "buy": "02"}  # 체결 조회의 매도매수구분
 SIDE_NAME = {code: side for side, code in SIDE_CODE.items()}
@@ -66,11 +67,13 @@ def query_market_open(env: str, day: date) -> bool:
 def parse_quote(ticker: str, etf: pd.DataFrame, stock: pd.DataFrame, day: str) -> dict:
     e, s = etf.iloc[0], stock.iloc[0]
     price, nav = _num(e["stck_prpr"]), float(e["nav"] or 0)
+    stop, status = s["temp_stop_yn"], str(s["iscd_stat_cls_code"])
+    halted = stop == "Y" or status == HALTED_STATUS
     return {
         "ticker": ticker, "date": day, "price": price, "nav": nav,
         "nav_gap": price / nav - 1 if nav else None,  # NAV가 없으면 판단 불가 → None
         "lower_limit": _num(e["stck_llam"]), "upper_limit": _num(e["stck_mxpr"]),
-        "halted": s["temp_stop_yn"] == "Y" or s["iscd_stat_cls_code"] == HALTED_STATUS,
+        "halted": halted if halted or (stop == "N" and status.isdigit()) else None,
     }
 
 
@@ -79,7 +82,10 @@ def parse_positions(holdings: pd.DataFrame) -> dict[str, int]:
     if holdings.empty:
         return {}
     qty = holdings.set_index("pdno")["hldg_qty"].astype(int)
-    return qty[qty > 0].to_dict()
+    held = qty[qty > 0]
+    if (qty < 0).any() or not held.index.is_unique:
+        raise ValueError("잔고에 음수 수량이나 같은 종목이 두 줄 있습니다")
+    return held.to_dict()
 
 
 def parse_holdings(holdings: pd.DataFrame) -> dict[str, dict]:
@@ -93,6 +99,8 @@ def parse_holdings(holdings: pd.DataFrame) -> dict[str, dict]:
                 continue
             sellable = _required_nonnegative_int(row["ord_psbl_qty"], "ord_psbl_qty")
             value = _required_nonnegative_int(row["evlu_amt"], "evlu_amt")
+            if ticker in result:
+                raise ValueError("같은 종목이 두 줄 있습니다")
             if sellable > qty or value <= 0:
                 raise ValueError("매도 가능 수량 또는 평가금액이 유효하지 않습니다")
         except (KeyError, ValueError) as error:
