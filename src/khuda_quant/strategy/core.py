@@ -16,7 +16,8 @@ def check_targets(rows):
         targets[column] = pd.to_datetime(targets[column], format="%Y-%m-%d")
     weights = pd.to_numeric(targets.target_weight, errors="raise")
     targets["target_weight"] = weights
-    if (not np.isfinite(weights).all() or (weights < 0).any()
+    # 개별 종목은 0~1로 제한하고, 합계에만 부동소수점 오차를 허용한다.
+    if (not np.isfinite(weights).all() or (weights < 0).any() or (weights > 1).any()
             or (targets.groupby("execution_date").target_weight.sum() > 1 + 1e-12).any()):
         raise ValueError("목표 비중 범위 오류")
     if (targets.as_of >= targets.execution_date).any():
