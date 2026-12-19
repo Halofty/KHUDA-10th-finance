@@ -10,7 +10,7 @@
 # - target_weights: 등록된 전략 실행 / account: 잔고 + 주문 가능 금액 / order_plans: plan_orders 결과를 이름 붙은 행으로
 # - place: KisError(거절) → rejected, KisUnknown(응답 없음) → unknown
 #     구분하지 않으면 확실한 거절도 unknown으로 남아 다음 실행이 UNRESOLVED_ORDERS로 막힌다
-# - track: fill_tracker에 broker와 마감 시각(order_window 끝)을 붙여 넘긴다
+# - track: fill_tracker에 broker와 마감 시각(order_window 끝), 주문 접수 때 받은 조직번호(취소에 필요)를 붙여 넘긴다
 # - reconcile: 실행 전 잔고 ± 이번 체결 = 예상 수량, 실제 잔고와 비교
 
 import logging
@@ -47,6 +47,7 @@ class KisServices:
         self.order_type = (settings.get("execution") or {}).get("order_type", "best_limit")
         if self.order_type not in ORD_DVSN:
             raise ValueError(f"execution.order_type은 {', '.join(ORD_DVSN)} 중 하나여야 합니다")
+        self.org_nos = {}  # 주문번호 → 조직번호
         if broker is not None:
             self.broker = broker
 
@@ -104,13 +105,14 @@ class KisServices:
         except KisError as error:
             logging.warning("KIS 주문 거절: %s", error)
             return {"status": "rejected"}
+        self.org_nos[reply["order_no"]] = reply["org_no"]
         return {"status": "accepted", "order_no": reply["order_no"]}
 
     def track(self, connection, plan_id, order_id, order_no, plan, policy):
         end = time.fromisoformat(self.settings["order_window"].split("~")[1].strip())
         deadline = datetime.combine(self.clock().date(), end, KST)
         return fill_tracker.track(self.broker, connection, plan_id, order_id, order_no, policy, deadline,
-                                  clock=self.clock, sleep=self.sleep)
+                                  org_no=self.org_nos.get(order_no), clock=self.clock, sleep=self.sleep)
 
     def reconcile(self, before, after, fills):
         expected = Counter(before["positions"])

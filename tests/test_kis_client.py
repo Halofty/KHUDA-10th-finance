@@ -1,12 +1,16 @@
 """KIS 인증 전 단계: .env 값으로 vendor용 yaml을 만들고 권한·누락 검사를 하는지 검증한다 (네트워크 호출 없음)."""
 
 import os
+import socket
 import stat
+import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
+from khuda_quant.kis import client
 from khuda_quant.kis.client import KisError, KisUnknown, call, limit_fetch, mask, write_config
 
 DEMO_ENV = {"KIS_PAPER_APP_KEY": "pk", "KIS_PAPER_APP_SECRET": "ps", "KIS_PAPER_ACCT_STOCK": "50001234"}
@@ -139,7 +143,27 @@ def test_call_marks_no_response_as_unknown():
     import requests
 
     def order_without_response():
-        raise requests.ConnectionError("reset")
+        raise requests.ConnectionError("Max retries exceeded with url: /x?CANO=50001234")
 
-    with pytest.raises(KisUnknown):
+    with pytest.raises(KisUnknown) as exc:
         call(order_without_response)
+    assert "50001234" not in str(exc.value)  # 이 메시지는 로그에 남는다
+
+
+def test_server_that_never_answers_times_out_as_unknown(home, monkeypatch):
+    # 연결만 받고 답하지 않는 서버(내 컴퓨터 안). 제한이 없으면 이 테스트는 끝나지 않는다
+    for name, value in DEMO_ENV.items():
+        monkeypatch.setenv(name, value)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        url = f"http://127.0.0.1:{server.getsockname()[1]}"
+
+        def url_fetch(api_url, ptr_id, tr_cont, params, appendHeaders=None, postFlag=False, hashFlag=True):
+            return (ka.requests.post if postFlag else ka.requests.get)(url)
+        ka = SimpleNamespace(auth=lambda svr: None, read_token=lambda svr: "t", getTREnv=lambda: None, _url_fetch=url_fetch)
+        monkeypatch.setitem(sys.modules, "kis_auth", ka)
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        monkeypatch.setattr(client, "TIMEOUT", 0.1)
+        client.connect("demo")
+        for post in (False, True):
+            with pytest.raises(KisUnknown):
+                call(lambda: ka._url_fetch("/x", "T", "", {}, postFlag=post))

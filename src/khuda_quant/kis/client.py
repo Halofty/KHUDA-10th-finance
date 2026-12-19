@@ -26,7 +26,8 @@
 #      당일 주문 조회(kis_broker.find_orders)로 미접수가 확인된 뒤에만 재전송
 #
 # - 로그 가리기: vendor의 _DEBUG를 켜지 않는다(헤더의 키·토큰을 출력함). 계좌번호는 mask()로 가림
-# - ponytail: vendor의 requests 호출에 timeout이 없어 서버가 멈추면 무한 대기. 3주차 응답 유실 작업에서 처리
+# - 시간 제한: vendor의 requests 호출에는 timeout이 없어 서버가 멈추면 무한 대기한다. connect()가 TIMEOUT을 붙이고,
+#   넘으면 네트워크 예외이므로 KisUnknown이 된다 (TIMEOUT은 연결, 응답 대기에 각각 적용)
 
 
 import logging
@@ -34,7 +35,9 @@ import os
 import sys
 import threading
 import time
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import requests
 import yaml
@@ -42,6 +45,7 @@ import yaml
 VENDOR_DIR = Path(__file__).parent / "vendor"
 SERVERS = {"demo": "vps", "real": "prod"}
 INTERVAL = {"demo": 1.0, "real": 1 / 15}  # 최소 호출 간격(초). demo 0.5초에서 EGW00201 남(26.12.02)
+TIMEOUT = 10  # 초. 조회 응답은 느릴 때 약 3.7초였다(26.11.30)
 RATE_LIMIT_CODE = "EGW00201"
 RATE_LIMIT_RETRIES = 3
 # ponytail: 마지막 응답 하나만 기억 — 한 프로세스에서 한 스레드로 호출한다고 가정. 여러 스레드면 threading.local로 바꾼다
@@ -101,6 +105,8 @@ def connect(env: str):
         sys.path.insert(0, str(VENDOR_DIR))
     import kis_auth as ka  # yaml을 만든 뒤에 import해야 함
 
+    # vendor가 쓰는 requests 함수는 get, post 둘뿐이다
+    ka.requests = SimpleNamespace(get=partial(requests.get, timeout=TIMEOUT), post=partial(requests.post, timeout=TIMEOUT))
     ka.auth(svr=SERVERS[env])
     # 발급에 실패하면 vendor는 메시지만 출력하고 넘어가므로 여기서 stop
     # getTREnv().my_token은 안 씀: vendor changeTREnv 버그로 새 토큰이 아니라 이전 값("")이 들어감
@@ -148,7 +154,8 @@ def call(fn, **kwargs):
     try:
         result = fn(**kwargs)
     except requests.RequestException as e:  # 연결 끊김 등: 서버가 받았는지 알 수 없음
-        raise KisUnknown(f"{fn.__name__}: 응답 없음 ({e})") from e
+        # 예외 원문에는 요청 주소의 계좌번호(CANO)가 들어 있을 수 있어 종류만 남긴다
+        raise KisUnknown(f"{fn.__name__}: 응답 없음 ({type(e).__name__})") from e
     res = _last_response
     if res is None:
         raise KisError(f"{fn.__name__}: KIS 호출이 없었음 (connect()를 먼저 해야 함)")

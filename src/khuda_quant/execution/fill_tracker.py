@@ -11,11 +11,14 @@
 # - track(broker, connection, plan_id, order_id, order_no, policy, deadline): rebalance가 new 주문 접수 뒤 부른다
 #   POLL_SEC마다 broker.fills(주문번호)로 누적 체결 수량·금액을 보고, DB에 기록된 합과의 차이를 체결 한 건으로 저장
 #   (KIS 일별 체결 조회는 주문별 누적값만 준다. fill_seq = 누적 체결 수량이라 다시 조회해도 같은 행이 된다)
+# - 체결 조회가 실패하면 멈추지 않고 다음 주기에 다시 조회한다. 대기가 끝날 때까지 실패하면 마지막으로 본 상태로
+#   정정·취소를 정하고, 한 번도 못 봤으면 취소한다. org_no(주문 접수 때 받은 조직번호)가 있어야 취소할 수 있다
 # - 정정·취소는 db.record_order_request(kind=revise|cancel) → broker 호출 → record_order_response 순서
 #   응답이 없으면(KisUnknown) unknown으로 남기고 멈춘다 (재전송 금지, 복원은 3주차)
 # - 반환: {complete, fills(new 주문의 체결, rebalance가 다시 기록해도 같은 값), filled_qty, filled_amt(정정 주문 포함 전체)}
-#   complete = 마지막 주문의 잔량이 0 (전량 체결 또는 취소 확정)
+#   complete = 마지막 주문의 잔량이 0 (전량 체결 또는 취소 확정)이고, 정정 전 주문의 체결도 모두 조회해 기록함
 # - ponytail: 정정 전 잔고 재확인(recheck_before_retry)은 안 함. 잔량만 정정하므로 수량이 늘지 않는다
+import logging
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -81,20 +84,26 @@ def _request(connection, broker, plan_id, kind, current, now, order_type):
 
 
 def track(broker, connection, plan_id, order_id, order_no, policy, deadline: datetime,
-          *, clock=lambda: datetime.now(KST), sleep=time.sleep) -> dict:
-    orders = [{"order_id": order_id, "order_no": order_no, "org_no": None}]
+          *, org_no=None, clock=lambda: datetime.now(KST), sleep=time.sleep) -> dict:
+    orders = [{"order_id": order_id, "order_no": order_no, "org_no": org_no}]
     on_unfilled = policy.get("on_unfilled", "reprice")
     retries = 0
 
     def poll(current):
-        status = broker.fills(current["order_no"])
+        try:
+            status = broker.fills(current["order_no"])
+        except KisError as error:
+            logging.warning("체결 조회 실패, 다음 주기에 다시 조회: %s", error)
+            return None
         if status is None:  # 접수 직후 아직 조회에 안 보일 수 있다
             return None
-        current["org_no"] = status["org_no"]
+        current.update(org_no=status["org_no"], seen=status)
         _save_new_fills(connection, current["order_id"], current["order_no"], status, clock())
         return status
 
     def report(complete):
+        for order in orders[:-1]:  # 정정 직전 체결분을 그때 조회하지 못했으면 여기서 채운다. 확인 못 하면 완료가 아니다
+            complete = poll(order) is not None and complete
         totals = [_recorded(connection, o["order_id"]) for o in orders]
         rows = connection.execute(
             "SELECT fill_seq, quantity, price, filled_at FROM fills WHERE order_id=? ORDER BY filled_at", (order_id,),
@@ -111,12 +120,13 @@ def track(broker, connection, plan_id, order_id, order_no, policy, deadline: dat
             sleep(POLL_SEC)
         if status is not None and status["remaining_qty"] == 0:
             return report(True)
-        if status is None:
-            return report(False)  # 기다려도 조회에 안 보임 → 사람이 확인
+        status = status or current.get("seen")  # 마지막 조회만 실패했으면 그 전에 본 상태로 정한다
+        if current["org_no"] is None:
+            return report(False)  # 조직번호를 몰라 취소할 수 없음 → 사람이 확인
         if on_unfilled == "keep":
             return report(False)
 
-        if (on_unfilled == "reprice" and retries < policy["max_retries"] and clock() < deadline
+        if (status is not None and on_unfilled == "reprice" and retries < policy["max_retries"] and clock() < deadline
                 and _quote_ok(broker, status["ticker"], policy)):
             reply = _request(connection, broker, plan_id, "revise", current, clock(), policy.get("order_type", "best_limit"))
             if reply == "unknown":
