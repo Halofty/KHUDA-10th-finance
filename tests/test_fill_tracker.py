@@ -1,4 +1,4 @@
-"""fill_tracker: 3분 대기 → 정정(최대 n회, 직전 iNAV 괴리 확인) → 취소, 마감 시각, 응답 없음, 조회 실패를 가짜 broker와 실제 SQLite로 검증한다."""
+"""fill_tracker: 3분 대기 → 정정(최대 n회, 직전 iNAV 괴리 확인) → 취소, 마감 시각, 응답 없음, 조회 실패, 남은 주문 정리(settle)를 가짜 broker와 실제 SQLite로 검증한다."""
 
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from khuda_quant.execution.fill_tracker import track
+from khuda_quant.execution.fill_tracker import settle, track
 from khuda_quant.kis.client import KisError, KisUnknown
 from khuda_quant.store import db
 
@@ -195,3 +195,74 @@ def test_order_never_seen_is_cancelled_if_org_no_is_known(setup, org_no, kinds):
     report, requests, clock = run(setup, broker, org_no=org_no)
     assert not report["complete"] and [kind for kind, _ in requests] == kinds
     assert broker.open_qty() == (0 if org_no else 10) and clock.now < DEADLINE
+
+
+# --- settle: 주문 목록의 행을 직접 만들어 판단만 본다 (전체 흐름은 test_services)
+
+def row(order_no, orig="", qty=10, filled=0, left=0, cancelled=0):
+    return {"order_no": order_no, "org_no": "91252", "orig_order_no": orig, "qty": qty, "filled_qty": filled,
+            "filled_amt": filled * PRICE, "remaining_qty": left, "cancelled_qty": cancelled}
+
+
+class ListBroker:
+    def __init__(self, *rows):
+        self.rows, self.days, self.cancelled = rows, [], []
+
+    def find_orders(self, ticker, side, day):
+        self.days.append(day)
+        return list(self.rows)
+
+    def cancel(self, order_no, org_no):
+        self.cancelled.append(order_no)
+        raise KisError("거절")
+
+
+def run_settle(setup, broker, *, pending=None, cancel=True, start=START):
+    connection, plan_id, order_id = setup
+    if pending == "new":
+        connection.execute("UPDATE orders SET status='unknown', order_no=NULL WHERE id=?", (order_id,))
+    elif pending:
+        with db.transaction(connection):
+            db.record_order_response(connection, db.record_order_request(connection, plan_id, START, kind=pending), "unknown")
+    clock = Clock(start)
+    done = settle(broker, connection, plan_id, cancel=cancel, clock=clock, sleep=clock.sleep)
+    assert done != db.has_unresolved_orders(connection)  # 정리됐다고 할 때만 다음 실행이 풀린다
+    return done, [tuple(r) for r in connection.execute("SELECT kind, status, order_no FROM orders ORDER BY id")], clock
+
+
+def test_settle_does_not_finish_while_revised_order_is_invisible(setup):
+    # 정정된 원주문은 잔량·취소가 모두 0이다. 새 주문이 아직 목록에 없으면 끝난 것으로 보면 안 된다
+    done, orders, _ = run_settle(setup, ListBroker(row("N1", filled=4)), pending="revise")
+    assert not done and orders[-1] == ("revise", "unknown", None)
+
+
+def test_settle_adopts_revised_order(setup):
+    done, orders, _ = run_settle(setup, ListBroker(row("N1", filled=4), row("R1", "N1", qty=6, filled=6)), pending="revise")
+    assert done and orders[-1] == ("revise", "accepted", "R1") and recorded(setup) == 10
+
+
+@pytest.mark.parametrize("rows,done", [
+    ([row("N7", filled=10), row("N8", qty=3, filled=3), row("N9", "N8", filled=10)], True),  # 수량이 같고 정정·취소가 아닌 하나
+    ([row("N7", filled=10), row("N8", filled=10)], False),  # 어느 것이 우리 주문인지 알 수 없다
+])
+def test_settle_matches_new_order_only_if_exactly_one_fits(setup, rows, done):
+    result, orders, _ = run_settle(setup, ListBroker(*rows), pending="new")
+    assert result is done and orders == [("new", "accepted", "N7") if done else ("new", "unknown", None)]
+
+
+def test_settle_gives_up_after_three_refused_cancels(setup):
+    broker = ListBroker(row("N1", left=10))
+    assert not run_settle(setup, broker)[0] and broker.cancelled == ["N1"] * 3
+
+
+def test_settle_without_cancel_only_records(setup):
+    broker = ListBroker(row("N1", filled=4, left=6))
+    done, _, clock = run_settle(setup, broker, cancel=False)
+    assert not done and not broker.cancelled and recorded(setup) == 4 and clock.now == START
+
+
+def test_settle_on_a_later_day_records_fills_on_the_order_day(setup):
+    broker = ListBroker(row("N1", filled=4, left=6))  # 그날 장 마감으로 효력이 끝난 주문
+    assert run_settle(setup, broker, start=START + timedelta(days=7))[0]
+    assert not broker.cancelled and broker.days == ["20261207"]
+    assert [tuple(r) for r in setup[0].execute("SELECT quantity, filled_at FROM fills")] == [(4, START.isoformat())]
