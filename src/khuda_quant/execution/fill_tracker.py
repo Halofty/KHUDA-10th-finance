@@ -15,6 +15,7 @@
 #   (KIS 일별 체결 조회는 주문별 누적값만 준다. fill_seq = 누적 체결 수량이라 다시 조회해도 같은 행이 된다)
 # - 체결 조회가 실패하면 멈추지 않고 다음 주기에 다시 조회한다. 대기가 끝날 때까지 실패하면 마지막으로 본 상태로
 #   정정·취소를 정하고, 한 번도 못 봤으면 취소한다. org_no(주문 접수 때 받은 조직번호)가 있어야 취소할 수 있다
+#   응답의 종목·방향·주문일이 우리 주문과 다르면 조회 실패와 같이 다룬다 (기록하지 않고 다시 조회)
 # - 정정·취소는 db.record_order_request(kind=revise|cancel) → broker 호출 → record_order_response 순서
 #   응답이 없으면(KisUnknown) unknown으로 남기고 멈춘다 (재전송 금지) → 이어서 settle이 확인한다
 # - 예상 못 한 오류·Ctrl+C면 남은 수량 취소를 한 번 보내고 오류를 그대로 올린다 (keep이면 보내지 않음)
@@ -22,8 +23,11 @@
 #   complete = 마지막 주문이 끝났고(전량 체결 또는 취소 확정), 정정 전 주문의 체결도 모두 조회해 기록함
 # - settle(broker, connection, plan_id, cancel): 끝나지 않은 계획 하나를 정리한다. 멈춘 직후와 다음 실행 시작 때 쓴다
 #   주문한 날의 주문 목록(find_orders)에서 ① 응답이 없거나 기록하지 못한 요청을 목록에 맞춰 기록하고 ② 체결을 기록하고 ③ 남은 수량을 취소
-#   접수 여부: 신규 = 종목·방향·수량이 같은 주문이 정확히 하나, 정정·취소 = 원주문번호가 우리 주문. 새로 주문하지는 않는다
-#   신규·정정은 요청 뒤 UNSEEN_SEC가 지나도 안 보여야 접수 안 됨으로 본다 (목록에 늦게 보일 수 있음)
+#   접수 여부: 신규 = 종목·방향·수량이 같고 주문 시각이 요청 시각과 MATCH_SEC 안인 주문이 정확히 하나,
+#   정정·취소 = 원주문번호가 우리 주문. 새로 주문하지는 않는다
+#   목록에 늦게 보일 수 있으므로 정정은 UNSEEN_SEC, 신규는 UNSEEN_NEW_SEC가 지나도 안 보여야 접수 안 됨으로 본다.
+#   신규는 멈춘 직후의 정리(SETTLE_SEC)에서는 정하지 않는다 → 다음 실행이 막히고, 그 뒤의 settle이 정한다.
+#   시각만 다른 주문이 있으면 우리 주문인지 알 수 없으므로 그날은 취소도, 접수 안 됨 처리도 하지 않는다
 #   지난 날짜의 주문은 장 마감으로 효력이 끝났으므로 체결만 기록한다. 확인하지 못하면 False → 다음 실행이 막힌다
 # - 주문의 끝(_closed) = 잔량 0이고 체결 + 취소 + 거부 = 주문 수량. 잔량만 보면 안 된다:
 #   정정된 원주문은 잔량·취소가 모두 0으로 나와 새 주문을 놓치고, 잔량이 공란인 응답은 0으로 읽혀 미체결을 놓친다
@@ -45,7 +49,9 @@ POLL_SEC = 10
 CANCEL_CONFIRM_POLLS = 6  # 취소 뒤 끝난 것을 확인할 때까지 조회 횟수
 SETTLE_SEC = 120  # settle이 확인을 계속하는 시간. 15:20 종가 동시호가 전에 끝나야 한다
 SETTLE_CANCELS = 3  # settle이 보내는 취소 횟수. 남은 수량이 없으면 거절될 뿐이라 여러 번 보내도 된다
-UNSEEN_SEC = 60  # 신규·정정 요청이 이만큼 지나도 주문 목록에 없으면 접수되지 않은 것으로 본다
+UNSEEN_SEC = 60  # 정정 요청이 이만큼 지나도 주문 목록에 없으면 접수되지 않은 것으로 보고 원주문을 취소한다
+UNSEEN_NEW_SEC = 300  # 신규는 잘못 정하면 미체결 주문을 잊으므로 더 오래 본다
+MATCH_SEC = 30  # 신규 주문의 요청 시각과 KIS 주문 시각의 최대 차이 (호출 제한 10초 + 시계 오차)
 
 
 def _recorded(connection, order_id) -> tuple[int, float]:
@@ -121,6 +127,7 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
            before_retry=None, may_send_retry=None, may_revise=None) -> dict:
     on_unfilled = policy.get("on_unfilled", "reprice")
     retries = 0
+    ticker, side = connection.execute("SELECT ticker, side FROM order_plans WHERE plan_id=?", (plan_id,)).fetchone()
 
     def poll(current):
         try:
@@ -129,6 +136,10 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
             logging.warning("체결 조회 실패, 다음 주기에 다시 조회: %s", type(error).__name__)
             return None
         if status is None:  # 접수 직후 아직 조회에 안 보일 수 있다
+            return None
+        today = f"{clock():%Y%m%d}"
+        if (status["ticker"], status["side"], status.get("order_date", today)) != (ticker, side, today):
+            logging.warning("체결 조회 응답이 우리 주문과 다름, 다음 주기에 다시 조회: %s", current["order_no"])
             return None
         current.update(org_no=status["org_no"], seen=status)
         _save_new_fills(connection, current["order_id"], current["order_no"], status, clock())
@@ -203,7 +214,15 @@ def _accepted(connection, plan_id) -> list[tuple[int, str]]:
 
 
 def _closed(row) -> bool:
-    return row["remaining_qty"] == 0 < row["qty"] <= row["filled_qty"] + row["cancelled_qty"] + row["rejected_qty"]
+    return row["remaining_qty"] == 0 < row["qty"] == row["filled_qty"] + row["cancelled_qty"] + row["rejected_qty"]
+
+
+def _placed_near(row, requested_at) -> bool:
+    try:
+        placed = datetime.strptime(row["order_date"] + row["order_time"], "%Y%m%d%H%M%S").replace(tzinfo=KST)
+    except (KeyError, ValueError):  # 시각을 모르면 우리 주문이라고 할 수 없다
+        return False
+    return abs((placed - datetime.fromisoformat(requested_at)).total_seconds()) <= MATCH_SEC
 
 
 def _sync_requests(connection, plan_id, quantity, rows, at, live) -> bool:
@@ -216,8 +235,9 @@ def _sync_requests(connection, plan_id, quantity, rows, at, live) -> bool:
     if not pending and not parent:
         return True
     known = {r["order_no"] for r in requests}
-    found = [row for row in rows.values() if row["orig_order_no"] == parent and row["order_no"] not in known
-             and (parent or row["qty"] == quantity)]
+    similar = [row for row in rows.values() if row["orig_order_no"] == parent and row["order_no"] not in known
+               and (parent or row["qty"] == quantity)]
+    found = [row for row in similar if parent or _placed_near(row, pending["requested_at"])]
     original = rows.get(parent)
     if len(found) > 1 or (found and parent and (original is None or original["remaining_qty"] > 0)):
         return False  # 어느 것인지 모르거나, 원주문에 아직 반영되지 않음
@@ -225,7 +245,8 @@ def _sync_requests(connection, plan_id, quantity, rows, at, live) -> bool:
         if pending is None:
             return True
         if live and pending["kind"] != "cancel":
-            if at - datetime.fromisoformat(pending["requested_at"]) < timedelta(seconds=UNSEEN_SEC):
+            unseen = timedelta(seconds=UNSEEN_SEC if parent else UNSEEN_NEW_SEC)
+            if similar or at - datetime.fromisoformat(pending["requested_at"]) < unseen:
                 return False
             if parent and (original is None or (original["remaining_qty"] == 0 and not _closed(original))):
                 return False  # 원주문이 정정된 흔적은 있는데 새 주문이 아직 안 보임
