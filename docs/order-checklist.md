@@ -1,9 +1,9 @@
 # 주문 장애 재현과 실전 전환 점검표
 
-주문 담당이 정리한다. 1장은 3주차 장애 처리(`unknown` 주문, 부분 체결, 취소 중 추가 체결, 재시작)를 KIS 모의 계좌에서 재현하는 방법이고, 2장은 12/7 첫 실전 전에 확인할 항목이다.
+주문 담당이 정리한다. 1장은 3주차 장애 처리(`unknown` 주문, 부분 체결, 취소 중 추가 체결, 재시작)를 KIS 모의 계좌에서 재현하는 방법이고, 2장은 12/21 첫 실전 전에 확인할 항목이다. 확인한 항목에는 날짜를 적었다.
 
 - 재현은 모두 **모의 계좌(demo), 장중(09:15~15:10)**에만 한다. 실전 키로 하지 않는다.
-- 코드 수준의 경우는 이미 가짜 broker 테스트로 확인한다 (`tests/test_fill_tracker.py`, `tests/test_kis_client.py`). 여기서는 실제 KIS가 그 가정대로 응답하는지를 본다.
+- 코드 수준의 경우는 이미 가짜 broker 테스트로 확인한다 (`tests/test_fill_tracker.py`, `tests/test_kis_client.py`, `tests/test_services.py`). 여기서는 실제 KIS가 그 가정대로 응답하는지를 본다.
 - 결과(응답 원문, DB `orders`·`fills` 상태)는 `docs/progress.md`에 날짜와 함께 남긴다.
 
 ## 1. 모의 계좌 장애 재현
@@ -43,9 +43,10 @@ print(broker.find_orders("069500", "buy"))  # 주문번호를 몰라도 여기�
 
 - [ ] `place`가 `KisUnknown`을 낸다 (`KisError`가 아니라)
 - [ ] `find_orders`로 방금 주문이 보인다 → 재전송하지 않고 이 주문번호로 이어 간다
+  - 정리(`settle`)는 종목·방향·수량이 같고 주문 시각이 요청과 30초 안인 주문만 우리 것으로 본다. 신규 주문의 원주문번호는 `0000000000`으로 온다 (12/19 확인)
 - [ ] 주문 직후 몇 초 안에 조회하면 아직 안 보일 수 있는지 (보일 때까지 걸린 시간 기록)
 
-**반대 경우 (보내기 전 끊김)**: 와이파이를 끄거나 `sudo ip link set <iface> down` 뒤 `place` → `KisUnknown`, 다시 연결 후 `find_orders`가 비어 있음 → 이때만 재전송해도 된다.
+**반대 경우 (보내기 전 끊김)**: 와이파이를 끄거나 `sudo ip link set <iface> down` 뒤 `place` → `KisUnknown`, 다시 연결 후 `find_orders`가 비어 있음. 프로그램은 재전송하지 않는다. 요청 5분 뒤 `--mode settle`이 미접수로 정하며, 같은 DB에서는 그날 그 종목이 `DUPLICATE_TICKER`로 막힌다 (`flow-check.md` B19).
 
 - [ ] 끊긴 상태에서 10초 안에 `KisUnknown`이 나는지 (`client.TIMEOUT`)
 
@@ -61,7 +62,9 @@ print(broker.find_orders("069500", "buy"))  # 주문번호를 몰라도 여기�
 
 - [ ] 각 경우 `--mode settle`이 `ok`로 끝나고 HTS에 남은 주문이 없는지
 - [ ] `--mode plan`은 취소하지 않고 `UNRESOLVED_ORDERS`로 멈추는지
-- [ ] 다음 날 실행해도 전날 주문의 체결이 기록되는지 (지난 날짜 조회)
+- [ ] 다음 날 실행해도 전날 주문의 체결이 기록되는지 (지난 날짜 주문 조회가 되는 것은 12/19에 12/2 주문으로 확인)
+
+주문 조회 응답에 정정·취소 구분(`rvse_cncl_dvsn_cd`)이 없다 (12/19 확인). 그래서 응답이 끊긴 정정·취소는 새 trade나 plan이 이어받지 못하고 `UNRESOLVED_ORDERS`로 멈춘다. 이때는 `--mode settle`로 정리한다.
 
 `kill` 시점을 맞추기 어렵다면 `fill_tracker.POLL_SEC` 사이(10초)에 죽이면 "체결 확인 중"이 된다.
 
@@ -87,22 +90,24 @@ print(broker.fills(order["order_no"]))
 ```
 
 - [ ] 이미 전량 체결된 주문을 취소하면 KIS가 거절하는지(`KisError`), 그때 오류 코드·메시지 기록 → `fill_tracker`는 거절 뒤 다시 조회해 잔량 0이면 완료로 본다
-- [ ] 일부 체결 뒤 취소되면 `filled_qty + cancelled_qty = qty`인지
-- [ ] 정정(`revise`)에서도 같은 상황이 생길 때 원주문·정정 주문의 수량이 맞는지
+- [ ] 일부 체결 뒤 취소되면 `filled_qty + cancelled_qty = qty`인지. 다르면 끝난 주문으로 보지 않아 `ORDER_NOT_FULLY_FILLED`로 멈춘다 (전량 취소는 체결 0 + 취소 1 = 주문 1로 12/19 확인)
+- [ ] 정정(`revise`)에서도 같은 상황이 생길 때 원주문·정정 주문의 수량이 맞는지 (정정 주문에 원주문번호가 들어 있는 것은 12/19 확인)
 
-## 2. 실전 전환 점검표 (12/7 첫 실전 전)
+## 2. 실전 전환 점검표 (12/21 첫 실전 전)
 
-| # | 항목 | 확인 방법 | 담당 |
-| --- | --- | --- | --- |
-| 1 | 실전 계좌 입금 (운용금 약 200만원) | `uv run --env-file .env python -m khuda_quant.kis.kis_broker real` → 잔고·매수 가능 금액 (조회만, 주문 안 나감) | 주문 |
-| 2 | 실전 앱키 발급, `.env`에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCT_STOCK`(앞 8자리), `KIS_ACCT_PROD` | 위 명령으로 인증 성공. 토큰 발급은 1분 1회, 발급마다 알림톡 | 주문 |
-| 3 | `.env` 권한과 커밋 제외 | `ls -l .env`, `git check-ignore .env` | 주문 |
-| 4 | 실전 호출 간격 | `client.INTERVAL["real"]` = 1/15초. 1번 명령의 "잔고 조회 5회" 시간에 초당 호출 초과 경고가 없는지 | 주문 |
-| 5 | 체결 정책 확정값 | `settings.yaml` `execution`: `order_type: best_limit`, `fill_wait_sec: 180`, `on_unfilled: reprice`, `max_retries: 3`, `max_nav_gap: 0.005` (전략팀 8-3, 8-8) | 주문 + 운영 (`_check_policy`가 `best_limit`을 받게) |
-| 6 | 주문 한도 | `max_order_krw`, `max_daily_orders` 확정값 입력 | 운영 |
-| 7 | 실전용 DB 파일 분리 | 모의와 다른 `--db` 경로 (한 DB는 한 계좌·환경) | 운영 |
-| 8 | timer 시각과 실행 인자 | 지금 `rebalance.timer`는 월 09:10, `--env paper --mode plan`. → 15:00, `--env live --mode trade --confirm-live` (사람의 주문 확인 여부는 팀 결정) | 운영 |
-| 9 | 모의 계좌에서 1장 재현 완료 | 1-1, 1-2, 1-4 체크 | 주문 + 운영 |
-| 10 | 실전 계획만 실행 (주문 없음) | 12/4(금) `--env live --mode plan`으로 실전 잔고·시세로 계획이 나오는지 | 운영 + 주문 |
-| 11 | 긴급 정지 | 프로젝트 폴더에 `STOP` 파일을 만들면 주문 전 멈춤. 이미 나간 주문은 HTS/MTS에서 직접 취소 | 전원 |
-| 12 | 첫 실전 당일(12/7) 대기 | 15:00~15:20 담당자가 로그·알림·HTS 체결 내역을 함께 본다 | 주문 (12/7 담당) |
+| # | 항목 | 확인 방법 | 담당 | 상태 |
+| --- | --- | --- | --- | --- |
+| 1 | 실전 계좌 입금 (운용금 약 200만원) | `uv run --env-file .env python -m khuda_quant.kis.kis_broker real` → 잔고·매수 가능 금액 (조회만, 주문 안 나감) | 주문 | 조회 성공 (12/19). 추가 입금 뒤 다시 조회 |
+| 2 | 실전 앱키 발급, `.env`에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCT_STOCK`(앞 8자리), `KIS_ACCT_PROD` | 위 명령으로 인증 성공. 토큰 발급은 1분 1회, 발급마다 알림톡 | 주문 | 완료 (12/19) |
+| 3 | `.env` 권한과 커밋 제외 | `ls -l .env`, `git check-ignore .env` | 주문 | 커밋 제외 확인 (12/19). 권한은 `chmod 600 .env` 권장 |
+| 4 | 실전 호출 간격 | `client.INTERVAL["real"]` = 1/15초. 1번 명령의 "잔고 조회 5회" 시간에 초당 호출 초과 경고가 없는지 | 주문 | 완료 (12/19, 5회 0.33초, 경고 없음) |
+| 5 | 실전 잔고·시세 응답 | 1번 명령에서 시세의 `halted`가 `False`로 나오는지. 보유 종목이 있으면 `sellable`, `value`가 채워지는지 | 주문 | 시세 확인 (12/19). 보유가 없어 잔고 필드는 모의 계좌 확인으로 대신함 |
+| 6 | 체결 정책 확정값 | `settings.yaml` `execution`: `order_type: best_limit`, `fill_wait_sec: 180`, `on_unfilled: reprice`, `max_retries: 3`, `max_nav_gap: 0.005` (전략팀 8-3, 8-8) | 주문 + 운영 | `best_limit` 허용은 됨 (PR #19). `settings.yaml` 입력 남음 |
+| 7 | 확정 전략·종목과 주문 한도 | `settings.yaml`의 `strategy`, `max_order_krw`, `max_daily_orders` 확정값 입력. 한도는 입금액에 맞춘다 | 전략·백테스트, 운영 | 남음 (`flow-check.md` B6) |
+| 8 | 실전용 DB 파일 분리 | 모의와 다른 `--db` 경로 (한 DB는 한 계좌·환경) | 운영 | 남음 |
+| 9 | timer 시각과 실행 인자 | 지금 `rebalance.timer`는 평일 15:00에 그 주 첫 거래일만 `--env paper --mode plan`을 실행한다. 실전은 `--env live --mode trade --confirm-live` (예약할지 사람이 실행할지는 팀 결정). 모의 계좌는 개장일 조회를 지원하지 않아 예약 실행이 건너뛴다 (B17) | 운영 | 남음 |
+| 10 | 모의 계좌에서 전체 흐름과 1장 재현 | `flow-check.md` 6장, 이 문서 1-1, 1-2, 1-4 | 주문 + 운영 | 12/21 장중 |
+| 11 | 실전 계획만 실행 (주문 없음) | 확정 설정을 넣은 뒤 12/21 장중에 `--env live --mode plan`으로 실전 잔고·시세로 계획이 나오는지. 휴장일에는 `NON_TRADING_DAY`로 건너뛴다 | 운영 + 주문 | 12/21 장중 |
+| 12 | 긴급 정지 | 프로젝트 폴더에 `STOP` 파일을 만든다. 주문 전이면 멈추고, 체결을 기다리는 중이면 약 10초 안에 남은 수량을 취소한다. 이미 체결된 수량은 그대로다 | 전원 | 대역으로 확인. 12/21 모의에서 한 번 실행 |
+| 13 | 멈췄을 때의 정리 명령 | `--mode settle` (실전은 `--env live --confirm-live`). 새 주문 없이 남은 수량만 취소하고, 주문 시간이 지나도 동작한다. 응답이 없던 신규 주문은 요청 5분 뒤에 실행해야 미접수로 정해진다. 그래도 `UNRESOLVED_ORDERS`면 HTS/MTS에서 직접 확인·취소 | 전원 | 12/21 모의에서 한 번 실행 |
+| 14 | 첫 실전 당일(12/21) 대기 | 15:00~15:20 담당자가 로그·알림·HTS 체결 내역을 함께 본다 | 주문 | 12/21 |
