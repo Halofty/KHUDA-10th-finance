@@ -1,3 +1,9 @@
-# Type=oneshot
-# ExecCondition: python -m khuda_quant.market_day rebalance (거래일·order_window·chk_holiday 판단, 건너뜀은 runs에 기록)
-# ExecStart: jobs/rebalance.py --env paper --mode plan, EnvironmentFile=-@PROJECT@/.env
+[Unit]
+Description=KHUDA weekly rebalance plan
+
+[Service]
+Type=oneshot
+WorkingDirectory=@PROJECT@
+EnvironmentFile=-@PROJECT@/.env
+ExecCondition="@PROJECT@/.venv/bin/python" -m khuda_quant.market_day rebalance --env paper
+ExecStart="@PROJECT@/.venv/bin/python" -m jobs.rebalance --env paper --mode plan
