@@ -8,12 +8,14 @@ import pytest
 from khuda_quant.strategy.core import check_targets
 
 ROOT = Path(__file__).resolve().parents[1]
+# 예제 검증은 시험용 설정으로 고정한다. config/settings.yaml의 확정 전략이 바뀌어도 결과가 달라지지 않게
+SETTINGS = ["--settings", "tests/fixtures/momentum_mock.yaml"]
 
 
 def test_month_with_residual_buys(tmp_path):
-    for args in (["jobs/backtest.py", "--output", str(tmp_path)],
+    for args in (["jobs/backtest.py", *SETTINGS, "--output", str(tmp_path)],
                  ["examples/week2/check_month.py", str(tmp_path)],
-                 ["jobs/backtest.py", "--strategy", "targets", "--targets",
+                 ["jobs/backtest.py", *SETTINGS, "--strategy", "targets", "--targets",
                   str(tmp_path / "targets.csv"), "--output", str(tmp_path / "replay")]):
         subprocess.run([sys.executable, *args], cwd=ROOT, check=True)
     assert (tmp_path / "daily.csv").read_bytes() == (tmp_path / "replay/daily.csv").read_bytes()

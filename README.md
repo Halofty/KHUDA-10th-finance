@@ -97,7 +97,7 @@ uv sync                    # .venv 생성, 의존성 설치
 cp .env.example .env       # 키·계좌·Slack 주소 입력
 uv run python -m pytest    # 테스트
 uv run python jobs/fetch_prices.py 005930 --start 2026-11-19 --end 2026-11-20  # 시세 수집
-uv run python jobs/backtest.py --strategy momentum            # 전략 검증
+uv run python jobs/backtest.py --settings tests/fixtures/momentum_mock.yaml  # 전략 검증 (예제 시세 + 시험용 설정)
 uv run python jobs/rebalance.py --mode plan --settings tests/fixtures/week2_operations.yaml --input tests/fixtures/week2_operations.json --db data/week2-demo.sqlite3  # 로컬 계획 검증
 ```
 
