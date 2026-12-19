@@ -47,20 +47,21 @@ print(broker.find_orders("069500", "buy"))  # 주문번호를 몰라도 여기�
 
 **반대 경우 (보내기 전 끊김)**: 와이파이를 끄거나 `sudo ip link set <iface> down` 뒤 `place` → `KisUnknown`, 다시 연결 후 `find_orders`가 비어 있음 → 이때만 재전송해도 된다.
 
-- [ ] vendor `requests`에 timeout이 없어 끊긴 상태에서 얼마나 멈추는지 기록 (오래 멈추면 timeout 추가가 필요, `client.py` ponytail 주석)
+- [ ] 끊긴 상태에서 10초 안에 `KisUnknown`이 나는지 (`client.TIMEOUT`)
 
 ### 1-2. 재시작: 주문 도중 프로세스가 죽음
 
 `rebalance`를 모의 계좌에서 `--mode trade`로 실행하고, 단계별로 `kill -9`한다.
 
-| 죽이는 시점 | 남는 DB 상태 | 다음 실행이 해야 하는 일 |
+| 죽이는 시점 | 남는 DB 상태 | 다음 실행(또는 `--mode settle`)이 하는 일 |
 | --- | --- | --- |
-| 주문 요청 기록 뒤, KIS 응답 전 | `orders.status = requested` | 멈춤(`UNRESOLVED_ORDERS`) → `find_orders`로 접수 여부 확인 |
-| 접수 뒤, 체결 확인 중 | `accepted`, 계획은 `sent` | 멈춤 → `fills(order_no)`로 이어서 기록, 잔량은 정책대로 |
-| 정정 요청 기록 뒤, 응답 전 | `revise`가 `requested` | 멈춤 → 원주문·정정 주문을 모두 조회 |
+| 주문 요청 기록 뒤, KIS 응답 전 | `orders.status = requested` | `find_orders`에서 종목·방향·수량이 같은 주문을 찾음. 하나면 이어받아 잔량 취소, 1분 동안 없으면 미접수 |
+| 접수 뒤, 체결 확인 중 | `accepted`, 계획은 `sent` | 체결을 기록하고 잔량 취소 |
+| 정정 요청 기록 뒤, 응답 전 | `revise`가 `requested` | 원주문번호로 정정 주문을 찾아 원주문·정정 주문의 체결을 기록하고 잔량 취소 |
 
-- [ ] 각 경우 다음 실행이 실제로 `UNRESOLVED_ORDERS`로 멈추는지 (지금 구현)
-- [ ] 자동 복원(조회로 이어 가기)은 3주차에 운영 담당과 함께 구현
+- [ ] 각 경우 `--mode settle`이 `ok`로 끝나고 HTS에 남은 주문이 없는지
+- [ ] `--mode plan`은 취소하지 않고 `UNRESOLVED_ORDERS`로 멈추는지
+- [ ] 다음 날 실행해도 전날 주문의 체결이 기록되는지 (지난 날짜 조회)
 
 `kill` 시점을 맞추기 어렵다면 `fill_tracker.POLL_SEC` 사이(10초)에 죽이면 "체결 확인 중"이 된다.
 

@@ -137,8 +137,9 @@ uv run pytest -q
 
 운용 흐름에 연결할 팀 모듈의 인터페이스와 미확정 설정은 `docs/progress.md`의 26.11.28. 기록을 참고한다.
 `--input` 없이 실행하면 `kis/services.py`가 실제 시세·전략·KIS 계좌를 연결한다. `settings.yaml`에 `strategy`(`name`, `tickers`)와 주문 한도가 있어야 한다.
+실행이 도중에 멈춰 주문이 남았으면 `--mode settle`로 정리한다. 새 주문은 내지 않고 남은 수량만 취소한다.
 
 ## 아직 구현하지 않은 것
 
 단계별 구현 현황과 남은 일은 `docs/flow-check.md`에 정리한다. KIS 모의 계좌에서의 전체 흐름 실행, 운용 한도·체결 정책 합의,
-KIS 휴장일 대조·ExecCondition의 건너뜀 기록, 재시작 복원, 실제 알림 수신 확인과 서버 배포는 후속 구현 대상이다.
+KIS 휴장일 대조·ExecCondition의 건너뜀 기록, 남은 주문 정리의 예약 실행, 실제 알림 수신 확인과 서버 배포는 후속 구현 대상이다.
