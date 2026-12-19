@@ -24,7 +24,9 @@ def plan_orders(run_id, weights, holdings, prices, equity, buying_power, *,
     prices = prices if current_prices is None else current_prices
     weights = {ticker: _decimal(weight) for ticker, weight in weights.items()}
     equity, buying_power, buffer = map(_decimal, (equity, buying_power, buffer))
-    if sum(weights.values()) > 1 or buffer >= 1:
+    # C2. 전략의 check_targets와 같은 합계 오차만 허용한다. 개별 비중과 예산은 그대로 검사한다.
+    if (any(weight > 1 for weight in weights.values())
+            or sum(weights.values()) > Decimal("1.000000000001") or buffer >= 1):
         raise ValueError("목표 비중 합계는 1 이하, 버퍼는 1 미만이어야 합니다.")
     budget = buying_power * (1 - buffer)
     sells, buys, remainders = [], [], []
