@@ -18,7 +18,7 @@
 import logging
 import time as time_module
 from collections import Counter
-from datetime import datetime, time
+from datetime import datetime
 from functools import cached_property
 from zoneinfo import ZoneInfo
 
@@ -26,14 +26,15 @@ import pandas as pd
 
 from khuda_quant.data.fetchers import FdrFetcher
 from khuda_quant.data.validators import validate_prices
-from khuda_quant.execution import fill_tracker
+from khuda_quant.execution import fill_tracker, recovery
 from khuda_quant.execution.order_planner import plan_orders
 from khuda_quant.execution.reconcile import compare_positions
 from khuda_quant.execution.risk_gate import valid_ticker
 from khuda_quant.kis.client import KisError, KisUnknown
 from khuda_quant.kis.kis_broker import ORD_DVSN, KisBroker
-from khuda_quant.market_day import is_trading_day
+from khuda_quant.market_day import is_trading_day, parse_order_window
 from khuda_quant.strategy.core import load_strategy
+from khuda_quant.strategy.universe import configured_candidates_path, read_candidates
 
 KST = ZoneInfo("Asia/Seoul")
 HISTORY_DAYS = 90  # 수집할 달력 일수(약 60거래일). ponytail: 더 긴 이력이 필요한 전략이 오면 늘린다
@@ -66,16 +67,28 @@ class KisServices:
             bars = FdrFetcher().fetch(ticker, f"{start:%Y-%m-%d}", f"{sessions[-1]:%Y-%m-%d}").data
             problems += [f"{ticker}: {p}" for p in validate_prices(bars, sessions, start, sessions[-1])]
             closes[ticker] = pd.Series(bars["close"].to_numpy(), index=pd.to_datetime(bars["date"]))
+        market = {"prices": pd.DataFrame(closes).sort_index(), "data_problems": problems, "quotes": {}}
         if problems:  # DB와 알림에는 DATA_INVALID만 남으므로 어느 종목인지는 로그로 남긴다
             logging.warning("시세 문제: %s", "; ".join(problems))
+            return market
+        candidates_file = settings["strategy"].get("candidates_file")
+        if candidates_file is not None:
+            market["candidates"] = read_candidates(configured_candidates_path(candidates_file))
         tickers = dict.fromkeys([*self.tickers, *self.broker.holdings()])
-        return {"prices": pd.DataFrame(closes).sort_index(), "data_problems": problems,
-                "quotes": {ticker: self.broker.quote(ticker) for ticker in tickers}}
+        market["quotes"] = {ticker: self.broker.quote(ticker) for ticker in tickers}
+        return market
 
     def target_weights(self, market, execution_date, settings):
         strategy = settings["strategy"]
         sessions = pd.DatetimeIndex([pd.Timestamp(execution_date)])
-        return load_strategy(strategy["name"])(market["prices"], sessions, **(strategy.get("params") or {}))
+        params = strategy.get("params") or {}
+        if "candidates" in params:
+            raise ValueError("후보 표는 strategy.candidates_file로 지정하세요")
+        candidates = market.get("candidates")
+        if candidates is None and strategy.get("candidates_file") is not None:
+            candidates = read_candidates(configured_candidates_path(strategy["candidates_file"]))
+        return load_strategy(strategy["name"])(market["prices"], sessions,
+                                               candidates=candidates, **params)
 
     def account(self, tickers):
         held = self.broker.holdings()
@@ -110,13 +123,24 @@ class KisServices:
         self.org_nos[reply["order_no"]] = reply["org_no"]
         return {"status": "accepted", "order_no": reply["order_no"]}
 
-    def track(self, connection, plan_id, order_id, order_no, plan, policy, may_revise):
-        end = time.fromisoformat(self.settings["order_window"].split("~")[1].strip())
+    def track(self, connection, plan_id, order_id, order_no, plan, policy, may_revise=None):
+        _, end = parse_order_window(self.settings["order_window"])
         deadline = datetime.combine(self.clock().date(), end, KST)
         return fill_tracker.track(self.broker, connection, plan_id, order_id, order_no, policy, deadline,
-                                  may_revise=may_revise, org_no=self.org_nos.get(order_no), clock=self.clock, sleep=self.sleep)
+                                  org_no=self.org_nos.get(order_no), clock=self.clock, sleep=self.sleep,
+                                  may_revise=may_revise,
+                                  before_retry=policy.get("before_retry"),
+                                  may_send_retry=policy.get("may_send_retry"))
+
+    def recover(self, connection):
+        return recovery.recover_orders(self.broker, connection, self.settings, clock=self.clock, sleep=self.sleep)
 
     def settle(self, connection, *, cancel):
+        if not cancel:
+            # plan 또는 keep 정책에서는 엄격한 주문 식별을 사용해 조회·기록만 한다.
+            recovery.recover_orders(self.broker, connection, self.settings, clock=self.clock, sleep=self.sleep,
+                                    cancel=False)
+            return
         for (plan_id,) in connection.execute("SELECT plan_id FROM order_plans WHERE status='sent'").fetchall():
             fill_tracker.settle(self.broker, connection, plan_id, cancel=cancel, clock=self.clock, sleep=self.sleep)
 
