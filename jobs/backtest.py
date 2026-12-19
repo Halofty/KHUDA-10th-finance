@@ -10,7 +10,7 @@ import yaml
 from khuda_quant.backtest.metrics import summarize
 from khuda_quant.backtest.run_bt import run_backtest
 from khuda_quant.market_day import is_trading_day
-from khuda_quant.strategy.universe import read_candidates, snapshot
+from khuda_quant.strategy.universe import configured_candidates_path, read_candidates, snapshot
 from khuda_quant.strategy.core import check_targets, load_strategy
 
 DEFAULT_SETTINGS = Path(__file__).resolve().parents[1] / "config" / "settings.yaml"
@@ -109,7 +109,15 @@ def main(argv=None):
         parser.error("시세 파일에 벤치마크 종가가 필요합니다")
     benchmark = prices.loc[sessions, args.benchmark]
     prices = prices[tickers] if tickers else prices.drop(columns=args.benchmark)
-    candidates = read_candidates(args.candidates) if args.candidates else None
+    try:
+        configured = strategy.get("candidates_file")
+        configured_candidates = configured_candidates_path(configured) if configured is not None else None
+        if configured_candidates and args.candidates and configured_candidates.resolve() != args.candidates.resolve():
+            parser.error("--candidates와 설정의 strategy.candidates_file이 일치하지 않습니다")
+        candidate_path = args.candidates or configured_candidates
+        candidates = read_candidates(candidate_path) if candidate_path is not None else None
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        parser.error(str(error))
     if args.strategy == "targets":
         if not args.targets:
             parser.error("--strategy targets에는 --targets가 필요합니다")
