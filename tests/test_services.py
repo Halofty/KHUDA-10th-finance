@@ -67,8 +67,7 @@ class KisDouble:
         self.orders[no] = {"order_no": no, "org_no": "91252", "orig_order_no": orig, "ticker": ticker, "side": side, "qty": qty,
                            "filled_qty": done, "filled_amt": done * price, "remaining_qty": qty - done,
                            "cancelled_qty": 0, "rejected_qty": 0,
-                           "order_date": f"{self.clock():%Y%m%d}", "order_time": f"{self.clock():%H%M%S}",
-                           "order_kind": "revise" if orig else "new"}
+                           "order_date": f"{self.clock():%Y%m%d}", "order_time": f"{self.clock():%H%M%S}"}
         return {"order_no": no, "org_no": "91252"}
 
     def place(self, ticker, side, qty, order_type):
@@ -103,8 +102,8 @@ class KisDouble:
         order, left = self._close(order_no)
         order["cancelled_qty"] = left
         self.cancels.append({**order, "order_no": f"{order_no}-C", "orig_order_no": order_no, "qty": left,
-                             "filled_qty": 0, "filled_amt": 0, "order_date": f"{self.clock():%Y%m%d}",
-                             "order_time": f"{self.clock():%H%M%S}", "order_kind": "cancel"})
+                             "filled_qty": 0, "filled_amt": 0, "cancelled_qty": 0, "order_date": f"{self.clock():%Y%m%d}",
+                             "order_time": f"{self.clock():%H%M%S}"})
         return {"order_no": f"{order_no}-C", "org_no": org_no}
 
     def open_qty(self):
@@ -230,9 +229,22 @@ def test_rejected_order_does_not_block_next_run(flow):
 
 def test_order_that_never_reached_kis_does_not_block_next_run(flow):
     run = flow(error=KisUnknown("응답 없음"))
-    assert run.reason == "ORDER_UNKNOWN" and run.elapsed >= timedelta(minutes=1)  # 1분 동안 안 보여야 접수 안 됨으로 본다
+    # 멈춘 직후에는 접수 안 됨으로 정하지 않고 다음 실행을 막는다. 5분이 지난 뒤의 settle이 정한다
+    assert run.reason == "ORDER_UNKNOWN" and run.query("SELECT status FROM orders") == [("unknown",)]
+    assert flow("plan", start=MONDAY + timedelta(minutes=3)).reason == "UNRESOLVED_ORDERS"
+    assert flow("settle", start=MONDAY + timedelta(minutes=5)).status == "ok"
     assert run.query("SELECT status FROM orders") == [("rejected",)]
     assert flow("plan").reason != "UNRESOLVED_ORDERS"
+
+
+def test_order_that_appears_late_is_cancelled_by_settle(flow, monkeypatch):
+    with monkeypatch.context() as hidden:
+        broken("place", LOST, accepted=True)(hidden)
+        hidden.setattr(KisDouble, "find_orders", lambda self, ticker, side, day: [])
+        run = flow(fill=lambda n, qty: 0)
+    assert run.reason == "ORDER_UNKNOWN" and run.broker.open_qty() > 0
+    assert flow("settle", broker=run.broker, start=MONDAY + timedelta(minutes=3)).status == "ok"
+    assert run.broker.open_qty() == 0
 
 
 def test_unfilled_order_is_cancelled_at_order_window_end(flow):

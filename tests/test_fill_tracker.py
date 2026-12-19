@@ -211,9 +211,10 @@ def test_error_right_after_revise_cancels_the_new_order(setup):
 
 # --- settle: 주문 목록의 행을 직접 만들어 판단만 본다 (전체 흐름은 test_services)
 
-def row(order_no, orig="", qty=10, filled=0, left=0, cancelled=0):
+def row(order_no, orig="", qty=10, filled=0, left=0, cancelled=0, at=START):
     return {"order_no": order_no, "org_no": "91252", "orig_order_no": orig, "qty": qty, "filled_qty": filled,
-            "filled_amt": filled * PRICE, "remaining_qty": left, "cancelled_qty": cancelled, "rejected_qty": 0}
+            "filled_amt": filled * PRICE, "remaining_qty": left, "cancelled_qty": cancelled, "rejected_qty": 0,
+            "order_date": f"{at:%Y%m%d}", "order_time": f"{at:%H%M%S}"}
 
 
 class ListBroker:
@@ -260,6 +261,15 @@ def test_settle_adopts_revised_order(setup):
 def test_settle_matches_new_order_only_if_exactly_one_fits(setup, rows, done):
     result, orders, _ = run_settle(setup, ListBroker(*rows), pending="new")
     assert result is done and orders == [("new", "accepted", "N7") if done else ("new", "unknown", None)]
+
+
+@pytest.mark.parametrize("seconds,ours", [(-60, False), (-30, True), (30, True), (60, False)])
+def test_settle_never_touches_an_order_placed_at_another_time(setup, seconds, ours):
+    # 같은 계좌의 다른 주문: 종목·방향·수량이 같아도 요청 시각과 다르면 취소하지 않고, 접수 안 됨으로도 정하지 않는다
+    broker = ListBroker(row("N7", left=10, at=START + timedelta(seconds=seconds)))
+    done, orders, _ = run_settle(setup, broker, pending="new", start=START + timedelta(minutes=10))
+    assert not done and bool(broker.cancelled) is ours
+    assert orders[0] == (("new", "accepted", "N7") if ours else ("new", "unknown", None))
 
 
 def test_settle_gives_up_after_three_refused_cancels(setup):
