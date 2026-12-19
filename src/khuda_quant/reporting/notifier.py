@@ -45,6 +45,21 @@ def redact(message: str, environ: Mapping | None = None) -> str:
     return re.sub(r"(?<!\d)\d{8}(?:[- ]?\d{2})?(?!\d)", MASK, message)
 
 
+def format_order_number(order_no, environ: Mapping | None = None) -> str:
+    """DB의 확정 주문번호를 표시하되 알림 전체의 계좌번호 마스킹은 유지한다."""
+    if order_no is None:
+        return "접수 여부 모름"
+    if not isinstance(order_no, str) or not re.fullmatch(r"[0-9]{1,10}", order_no):
+        return "번호 확인 필요"
+    environ = os.environ if environ is None else environ
+    secrets = (environ.get(name) for name in SECRET_NAMES)
+    if any(value and value in order_no for value in secrets):
+        return MASK
+    # KIS는 앞의 0을 생략해도 조회할 수 있다. 긴 번호는 두 부분으로 표시한다.
+    number = order_no.lstrip("0") or "0"
+    return f"{number[:5]}-{number[5:]}" if len(number) >= 8 else number
+
+
 def _slack_webhook(url: str) -> bool:
     try:
         parsed = urlsplit(url)
