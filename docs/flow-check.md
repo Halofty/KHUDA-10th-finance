@@ -37,12 +37,12 @@
 | 사후 대조 | `execution/reconcile.py` | 데이터 | 됨 | 연결 | |
 | 기록 | `store/*` | 운영 | 됨 | 연결 | B10 |
 | 알림 | `reporting/notifier.py` | 운영 | 됨 | 화면 출력만 | B7 |
-| 일일 점검 | `jobs/daily.py` | 데이터 | 점검 함수만, 실행부 없음 | 없음 | B9 |
+| 일일 점검 | `jobs/daily.py` | 데이터 | 됨 | 연결 | B8, B9 |
 
 ## 3. 확인한 방법과 결과
 
 ```bash
-uv run python -m pytest -q     # 178개 통과, 예상 실패(xfail) 3개
+uv run python -m pytest -q     # 222개 통과, 예상 실패(xfail) 3개
 ```
 
 연결 테스트(`tests/test_services.py`)는 시험용 설정 `tests/fixtures/momentum_mock.yaml`을 그대로 읽는다.
@@ -88,7 +88,7 @@ A2는 첫 주문이 `fill_wait_sec`(3분) 안에 전량 체결되면 나타나�
 | B6 | 확정 전략·종목·한도·체결 정책 없음 | `settings.yaml`로는 시작 단계에서 멈춤 | 전략팀 확정 후 입력 | 전략·백테스트, 운영 |
 | B7 | Slack 수신 미확인 | 주소가 없어 화면에만 출력됨 | `.env`에 `SLACK_WEBHOOK_URL`, 설정의 `channel: slack` | 운영 |
 | B8 | 예약 실행 없음 | systemd 파일 5개가 주석뿐, `market_day`에 실행부 없음 | timer·service 작성, 건너뜀 기록, 휴장일 대조 | 운영 |
-| B9 | 일일 점검을 실행할 수 없음 | `daily.py`에 실행부가 없고, 알림 이름이 `Notifier`에 없어 오류. `skipped`로 끝난 날은 누락으로 알리지 않음 | 실행부 작성, 알림 이름 통일 | 데이터 |
+| B9 | 일일 점검을 모의 계좌로 확인하지 않음 | 실행부·알림은 연결됨. 예정일에 성공한 trade가 없으면(`plan`만 성공, `skipped` 포함) 알림 | 모의 계좌 잔고와 Slack 수신 확인 | 데이터 |
 | B10 | 미확정 주문 자동 복원 없음 | `UNRESOLVED_ORDERS`로 멈추면 사람이 풀어야 함 | `order-checklist.md` 1-1, 1-2 재현 후 구현 | 운영, 주문 |
 
 ### C. 흐름 시험은 막지 않지만 고칠 것
@@ -96,10 +96,10 @@ A2는 첫 주문이 `fill_wait_sec`(3분) 안에 전량 체결되면 나타나�
 | 번호 | 내용 | 담당 |
 | --- | --- | --- |
 | C1 | 리밸런싱 요일이 월요일로 고정. 화목 같은 주기는 요일 목록 설정이 필요 (7장) | 전략·백테스트, 운영 |
-| C2 | 비중 합이 `1.0000000000000002`여도 거부됨. `core.check_targets`는 허용하지만 `rebalance`와 `order_planner`는 허용하지 않음. 최적화 결과를 넣으면 걸릴 수 있음 | 운영, 데이터 |
+| C2 | (완료) 비중 합의 허용 오차를 전략·리밸런싱·주문 계획 모두 1e-12로 통일. 개별 비중과 현금 한도 검사는 그대로 | 운영, 데이터 |
 | C3 | 기간이 겹치는 시세 파일이 있으면 `jobs/backtest.py`의 `read_prices`가 실패 | 전략·백테스트 |
-| C4 | 영문이 섞인 종목코드(`0138D0` RISE 동학개미)를 거부 | 운영, 데이터 |
-| C5 | `jobs/fetch_krx_inputs.py` import 실패 (`krx_fetchers.py`가 `data/`가 아니라 `jobs/`에 있음) | 데이터 |
+| C4 | (완료) 시세 수집과 주문 점검에서 영문 대문자가 섞인 종목코드(`0138D0` RISE 동학개미)를 허용 | 운영, 데이터 |
+| C5 | (완료) `krx_fetchers.py`를 `src/khuda_quant/data/`로 옮겨 `jobs/fetch_krx_inputs.py`가 실행됨. 실제 KRX 다운로드는 미확인 | 데이터 |
 | C6 | 거래대금 필터(`candidates`)가 운용에는 연결되지 않음. 백테스트에만 있음 | 주문, 전략·백테스트 |
 | C7 | 백테스트가 `settings.yaml`을 읽지 않아 종목·파라미터가 운용과 어긋날 수 있음 | 전략·백테스트 |
 | C8 | `uv run pytest`는 `jobs`를 찾지 못해 실패. `uv run python -m pytest`로 실행 | 운영 |

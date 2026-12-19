@@ -7,21 +7,21 @@ from pathlib import Path
 
 import pandas as pd
 
-from khuda_quant.data.fetchers import FdrFetcher
+from khuda_quant.data.fetchers import FdrFetcher, valid_price_ticker
 from khuda_quant.data.storage import save_prices
 from khuda_quant.data.validators import validate_prices
 
 
 def main():
     parser = argparse.ArgumentParser(description="Fetch and validate Korean daily bars")
-    parser.add_argument("tickers", nargs="+", help="Six-digit KRX codes")
+    parser.add_argument("tickers", nargs="+", help="Six-character KRX codes")
     parser.add_argument("--start", required=True, help="Start date (YYYY-MM-DD)")
     parser.add_argument("--end", required=True, help="End date (YYYY-MM-DD)")
     parser.add_argument("--sessions", type=Path, help="Optional CSV with expected trading dates")
     parser.add_argument("--output", type=Path, default=Path("data/market"))
     args = parser.parse_args()
-    if any(len(t) != 6 or not t.isascii() or not t.isdigit() for t in args.tickers):
-        parser.error("tickers must be six ASCII digits")
+    if any(not valid_price_ticker(t) for t in args.tickers):
+        parser.error("종목코드는 숫자와 영문 대문자로 된 6자리 문자열이어야 합니다.")
     start, end = args.start, args.end
     start_date, end_date = pd.to_datetime([start, end], format="%Y-%m-%d")
     if start_date > end_date or [start, end] != [d.strftime("%Y-%m-%d") for d in (start_date, end_date)]:

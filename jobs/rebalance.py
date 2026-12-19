@@ -141,7 +141,8 @@ def _targets(table, execution_date, settings):
                     or not isinstance(row["strategy_version"], str) or not row["strategy_version"].strip()):
                 raise ValueError
         if (not rows or len({r["ticker"] for r in rows}) != len(rows)
-                or sum(r["target_weight"] for r in rows) > 1
+                # C2. 개별 비중은 위에서 검사하고 합계에만 1e-12를 허용한다.
+                or sum(r["target_weight"] for r in rows) > money("1.000000000001")
                 or len({r["as_of"] for r in rows}) != 1
                 or len({r["strategy_version"] for r in rows}) != 1):
             raise ValueError

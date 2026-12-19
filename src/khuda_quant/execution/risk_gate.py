@@ -9,6 +9,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from numbers import Integral
 import os
+import re
 from pathlib import Path
 
 
@@ -30,7 +31,7 @@ def integer(value, minimum=0) -> bool:
 
 
 def valid_ticker(ticker) -> bool:
-    return isinstance(ticker, str) and len(ticker) == 6 and ticker.isascii() and ticker.isdigit()
+    return isinstance(ticker, str) and re.fullmatch(r"[A-Z0-9]{6}", ticker) is not None
 
 
 def estimated_amount(plan: Mapping, quote: Mapping) -> Decimal:
