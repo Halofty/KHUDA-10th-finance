@@ -32,7 +32,7 @@
 
 ```powershell
 uv sync --locked
-uv run python jobs/backtest.py
+uv run python jobs/backtest.py --settings tests/fixtures/momentum_mock.yaml
 uv run python examples/week2/check_month.py
 uv run python -m pytest -q
 ```
@@ -48,7 +48,7 @@ uv run python -m pytest -q
 - 팀에서 같은 5열의 목표비중 표를 받으면 아래 명령으로 독립 전략 계산을 건너뛰고 실제 표를 재생한다. 실행일마다 미편입 후보도 비중 0으로 명시한다. 시세 파일은 그 후보와 벤치마크를 포함한다. 예제 외 기간에는 --start 및 --end를 바꾼다. check_month.py는 이번 10월 예제 전용 검산이다.
 
 ```powershell
-uv run python jobs/backtest.py --strategy targets --targets examples/week2/results/targets.csv --output output/replay
+uv run python jobs/backtest.py --settings tests/fixtures/momentum_mock.yaml --strategy targets --targets examples/week2/results/targets.csv --output output/replay
 ```
 
 운영 단계의 reconcile.py는 내부 기록과 증권사 보유 수량을 대조하며 daily.py는 마감 점검·보고를 담당한다. 향후 실체결과의 비교 표는 체결일, 종목, 목표 비중, 모의/실제 체결 수량, 모의/실제 평균 가격, 비용, 차이 사유를 기록한다. 확정 전략표와 실행 조건은 팀 합의 후 config/settings.yaml에 반영한다.
