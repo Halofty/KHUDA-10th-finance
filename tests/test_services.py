@@ -213,6 +213,27 @@ def test_unfilled_order_is_cancelled_at_order_window_end(flow):
     assert run.elapsed <= timedelta(minutes=5, seconds=10)
 
 
+def test_one_failed_fill_query_does_not_stop_the_run(flow, monkeypatch):
+    fills, failed = KisDouble.fills, []
+
+    def once(self, order_no):
+        if not failed:
+            failed.append(order_no)
+            raise KisUnknown("응답 없음")
+        return fills(self, order_no)
+    monkeypatch.setattr(KisDouble, "fills", once)
+    assert flow().status == "ok" and failed
+
+
+def test_unfilled_order_is_cancelled_even_if_fill_queries_keep_failing(flow, monkeypatch):
+    def fail(self, order_no):
+        raise KisUnknown("응답 없음")
+    monkeypatch.setattr(KisDouble, "fills", fail)
+    run = flow(fill=lambda n, qty: 0)
+    assert run.reason == "ORDER_NOT_FULLY_FILLED" and [o["remaining_qty"] for o in run.broker.orders.values()] == [0]
+    assert flow("plan").reason == "UNRESOLVED_ORDERS"  # 취소를 확인하지 못했으므로 사람이 볼 때까지 막는다
+
+
 def test_balance_mismatch_is_recorded_and_alerted(flow):
     run = flow(lost=1)
     assert run.reason == "BALANCE_MISMATCH" and "[mismatch] 잔고 불일치 2건 확인 필요" in run.alerts
