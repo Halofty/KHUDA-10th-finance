@@ -94,6 +94,9 @@ class SampleServices:
             {"fill_seq": "1", "quantity": quantity, "price": price, "filled_at": NOW.isoformat()},
         ]}
 
+    def settle(self, connection, *, cancel):
+        pass  # 정리하지 못한 경우. 실제 정리는 test_fill_tracker, test_services에서 확인한다
+
     def reconcile(self, before, after, fills):
         self.trace.append(("reconcile", before["cash_available"], after["cash_available"], len(fills)))
         return self.mismatch
