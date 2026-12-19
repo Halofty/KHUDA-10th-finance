@@ -1,5 +1,8 @@
 [Unit]
 Description=KHUDA weekly rebalance plan
+Wants=network-online.target
+After=network-online.target
+OnFailure=rebalance-settle.service
 
 [Service]
 Type=oneshot
@@ -7,3 +10,4 @@ WorkingDirectory=@PROJECT@
 EnvironmentFile=-@PROJECT@/.env
 ExecCondition="@PROJECT@/.venv/bin/python" -m khuda_quant.market_day rebalance --env paper
 ExecStart="@PROJECT@/.venv/bin/python" -m jobs.rebalance --env paper --mode plan
+TimeoutStopSec=300

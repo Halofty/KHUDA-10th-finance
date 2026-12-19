@@ -41,14 +41,16 @@ HISTORY_DAYS = 90  # 수집할 달력 일수(약 60거래일). ponytail: 더 긴
 
 
 class KisServices:
-    def __init__(self, env, settings, *, broker=None, clock=lambda: datetime.now(KST), sleep=time_module.sleep):
+    def __init__(self, env, settings, *, broker=None, clock=lambda: datetime.now(KST), sleep=time_module.sleep,
+                 settle_only=False):
         self.broker_env, self.settings, self.clock, self.sleep = env, settings, clock, sleep
-        self.tickers = (settings.get("strategy") or {}).get("tickers")
-        if (not isinstance(self.tickers, list) or not self.tickers or len(set(self.tickers)) != len(self.tickers)
-                or not all(valid_ticker(ticker) for ticker in self.tickers)):
+        # 주문 정리는 SQLite의 기존 계획을 조회하므로 확정 전략이나 신규 주문 방식이 필요하지 않다.
+        self.tickers = [] if settle_only else (settings.get("strategy") or {}).get("tickers")
+        if not settle_only and (not isinstance(self.tickers, list) or not self.tickers
+                or len(set(self.tickers)) != len(self.tickers) or not all(valid_ticker(ticker) for ticker in self.tickers)):
             raise ValueError('settings의 strategy.tickers에 중복 없는 6자리 종목코드 목록이 필요합니다 (예: ["091160", "102970"])')
-        self.order_type = (settings.get("execution") or {}).get("order_type", "best_limit")
-        if self.order_type not in ORD_DVSN:
+        self.order_type = None if settle_only else (settings.get("execution") or {}).get("order_type", "best_limit")
+        if not settle_only and self.order_type not in ORD_DVSN:
             raise ValueError(f"execution.order_type은 {', '.join(ORD_DVSN)} 중 하나여야 합니다")
         self.org_nos = {}  # 주문번호 → 조직번호
         if broker is not None:

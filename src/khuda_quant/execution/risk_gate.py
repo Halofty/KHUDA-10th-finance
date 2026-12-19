@@ -45,7 +45,7 @@ def estimated_amount(plan: Mapping, quote: Mapping) -> Decimal:
 
 def nav_gap_reasons(quote: Mapping, policy: Mapping, *, required=False) -> list[str]:
     """ETF의 현재가/iNAV 괴리율을 같은 기준으로 최초 주문과 정정 전에 검사한다."""
-    if not (required or "nav_gap" in quote or "max_nav_gap" in policy
+    if not (required or "nav_gap" in quote or "nav" in quote or "max_nav_gap" in policy
             or policy.get("order_type") == "best_limit"):
         return []  # iNAV가 없는 일반 주식/기존 오프라인 지정가 계획
     try:
@@ -55,6 +55,13 @@ def nav_gap_reasons(quote: Mapping, policy: Mapping, *, required=False) -> list[
     except ValueError:
         return ["NAV_LIMIT_INVALID"]
     try:
+        if "nav" in quote:
+            # 원자료에서 가격 차이와 허용 금액을 Decimal로 비교한다. 나눗셈 오차를 피한다.
+            price, nav = money(quote.get("price")), money(quote["nav"])
+            if price <= 0 or nav <= 0:
+                raise ValueError
+            return ["NAV_GAP_LIMIT"] if abs(price - nav) > nav * limit else []
+        # 기존 어댑터는 괴리율만 전달할 수 있다.
         gap = money(quote.get("nav_gap"))
         if gap <= -1:
             raise ValueError
