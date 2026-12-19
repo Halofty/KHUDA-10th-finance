@@ -43,7 +43,7 @@
 ## 3. 확인한 방법과 결과
 
 ```bash
-uv run python -m pytest -q     # 268개 통과, 예상 실패(xfail) 3개
+uv run python -m pytest -q     # 274개 통과, 예상 실패(xfail) 3개
 ```
 
 연결 테스트(`tests/test_services.py`)는 시험용 설정 `tests/fixtures/momentum_mock.yaml`을 그대로 읽는다.
@@ -60,6 +60,7 @@ uv run python -m pytest -q     # 268개 통과, 예상 실패(xfail) 3개
 | KIS가 주문 거절 | 중단, 다음 실행은 가능 | `[error] ORDER_REJECTED` |
 | 주문 응답 없음 | 중단. KIS 주문 목록에서 접수 여부를 확인해 남은 수량을 취소 | `[order] 미완료 주문 정리 완료`, `[error] ORDER_UNKNOWN` |
 | 정정·취소 응답 없음, 취소 거절, 예상 못 한 오류, Ctrl+C, 종료 신호 | 중단하기 전에 같은 방법으로 정리 | `[order] 미완료 주문 정리 완료`, `[error] 사유` |
+| DB에 쓸 수 없음 | 기록하지 못해도 취소는 보냄. 다음 정리가 KIS 주문 목록을 보고 체결과 취소를 채움 | `[error] 사유` |
 | 정리를 확인하지 못함 (조회 실패, 취소가 계속 거절됨) | 다음 실행 차단. 다음 실행이 시작할 때 다시 정리 | `[error] 사유`, 다음 실행은 `UNRESOLVED_ORDERS` |
 | 강제 종료(`kill -9`), 정전 | 정리하지 못한 채 끝남. 다음 실행이나 `--mode settle`이 정리 | **없음** (8장) |
 | 끝까지 미체결 | 정정 → 마감 시각에 취소, 나머지 주문 중단 | `[error] ORDER_NOT_FULLY_FILLED` |
@@ -228,3 +229,9 @@ python jobs/rebalance.py --env paper --mode settle    # 실전은 --env live --c
 
 - 실행 잠금을 얻은 뒤에도 `job='rebalance'`이고 `running`인 이전 기록이 있으면 죽은 실행이다. `failed`로 바꾸고 `error` 알림을 보낸다.
 - 잠금을 얻지 못한 실행도 잠깐 `running`으로 기록되므로, 방금 시작한 기록은 건드리지 않게 한다.
+
+### 8-4. 트랜잭션 시작 위치 (`store/db.py`)
+
+`transaction()`이 `BEGIN`을 `try` 밖에서 실행한다. 그 직후 아주 짧은 순간에 Ctrl+C가 들어오면 트랜잭션이 열린 채 남아 이후 기록이 모두 실패한다. 지금은 `fill_tracker`와 `rebalance`가 멈출 때 `rollback()`으로 대부분 막는다.
+
+- `connection.execute("BEGIN")`을 `try` 안으로 옮긴다. 그러면 두 파일의 `rollback()`은 지워도 된다.

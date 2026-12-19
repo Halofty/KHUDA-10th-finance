@@ -444,9 +444,12 @@ def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="pap
         except Exception as exc:
             # 외부 예외의 원문은 키·계좌번호가 섞일 수 있어 DB와 알림에 복사하지 않는다.
             status, reason = "failed", f"INTERNAL_ERROR:{type(exc).__name__}"
-        db.finish_run(connection, run_id, status, run.now(), reason)
-        if status != "ok":
-            notifier.send("error" if status == "failed" else "skip", reason)
+        try:
+            connection.rollback()  # 트랜잭션 도중에 멈췄으면 되돌린다
+            db.finish_run(connection, run_id, status, run.now(), reason)
+        finally:  # DB에 쓸 수 없어도 알림은 보낸다
+            if status != "ok":
+                notifier.send("error" if status == "failed" else "skip", reason)
         return RunResult(run_id, status, reason)
 
 

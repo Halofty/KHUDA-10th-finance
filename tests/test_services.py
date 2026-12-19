@@ -369,6 +369,26 @@ def test_interrupted_revise_is_not_recorded_as_the_cancel_that_replaced_it(flow,
         ("new", "accepted", "N1"), ("revise", "rejected", None), ("cancel", "accepted", "N1-C")]
 
 
+def test_stop_inside_a_transaction_before_orders_still_records_the_run(flow, monkeypatch):
+    def stop(run, **options):
+        run.connection.execute("BEGIN")
+        raise KeyboardInterrupt
+    monkeypatch.setattr(rebalance._Run, "account", stop)
+    assert flow().query("SELECT status, skip_reason FROM runs") == [("failed", "INTERRUPTED")]
+
+
+def test_failure_is_alerted_even_if_run_cannot_be_recorded(flow, monkeypatch):
+    alerts, send = [], Notifier.send
+    monkeypatch.setattr(Notifier, "send", lambda self, event, message: alerts.append((event, message)) or send(self, event, message))
+
+    def locked(*args):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(rebalance.db, "finish_run", locked)
+    with pytest.raises(sqlite3.OperationalError):
+        flow(error=KisError("거절"))
+    assert alerts[-1] == ("error", "ORDER_REJECTED")
+
+
 @pytest.fixture
 def killed(flow, monkeypatch):
     """정리할 틈 없이 죽은 실행(kill -9, 정전): 일부 체결된 주문이 열린 채 남는다."""
