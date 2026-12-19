@@ -1,12 +1,14 @@
 """잔고 조회 응답(output1)을 {종목코드: 보유 수량}으로 바꾸는지 검증한다 (네트워크 호출 없음)."""
 
+from datetime import date
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
 from khuda_quant.kis import kis_broker
-from khuda_quant.kis.kis_broker import parse_holdings, parse_order, parse_orders, parse_positions, parse_quote
+from khuda_quant.kis.kis_broker import (parse_holdings, parse_market_open, parse_order, parse_orders,
+                                       parse_positions, parse_quote)
 
 
 def test_positions_keep_leading_zero_and_drop_sold_out():
@@ -19,11 +21,27 @@ def test_empty_account_has_no_positions():
     assert parse_positions(pd.DataFrame()) == {}
 
 
+def test_market_open_uses_exact_requested_date():
+    rows = pd.DataFrame({"bass_dt": ["20261026", "20261027"], "opnd_yn": ["Y", "N"]})
+    assert parse_market_open(rows, date(2026, 10, 26))
+    assert not parse_market_open(rows, date(2026, 10, 27))
+    with pytest.raises(ValueError):
+        parse_market_open(rows, date(2026, 10, 28))
+
+
 def test_holdings_include_sellable_quantity_and_value():
     rows = pd.DataFrame({"pdno": ["005930", "069500"], "hldg_qty": ["3", "0"], "ord_psbl_qty": ["2", "0"],
                          "evlu_amt": ["210000", "0"]})
     assert parse_holdings(rows) == {"005930": {"qty": 3, "sellable": 2, "value": 210000}}
     assert parse_holdings(pd.DataFrame()) == {}
+
+
+@pytest.mark.parametrize("bad_value", ["", None, "NaN", "-1"])
+def test_held_position_does_not_treat_missing_value_as_zero(bad_value):
+    frame = pd.DataFrame({"pdno": ["005930"], "hldg_qty": ["3"], "ord_psbl_qty": ["2"],
+                          "evlu_amt": [bad_value]})
+    with pytest.raises(ValueError):
+        parse_holdings(frame)
 
 
 @pytest.mark.parametrize("blank", [{"evlu_amt": ""}, {"evlu_amt": "0"}, {"ord_psbl_qty": ""}, {"hldg_qty": ""}])
@@ -61,12 +79,26 @@ def test_find_orders_asks_for_the_given_day(monkeypatch):
     broker = object.__new__(kis_broker.KisBroker)  # 인증 없이 조회 인자만 본다
     broker.env, broker.trenv, broker._inquire_daily_ccld = "demo", SimpleNamespace(my_acct="", my_prod=""), None
     assert broker.find_orders("069500", "buy", "20261214") == []
+    assert broker.find_orders("069500", "buy", day=date(2026, 12, 14)) == []
+    assert broker.fills("0000000001", day=date(2026, 12, 14)) is None
     broker.find_orders("069500", "buy")
-    assert [(a["inqr_strt_dt"], a["inqr_end_dt"]) for a in asked] == [("20261214",) * 2, (kis_broker.today(),) * 2]
+    assert [(a["inqr_strt_dt"], a["inqr_end_dt"]) for a in asked] == [
+        ("20261214",) * 2, ("20261214",) * 2, ("20261214",) * 2, (kis_broker.today(),) * 2]
 
 
 def test_no_orders_today():
     assert parse_orders(pd.DataFrame()) == []
+
+
+def test_order_lookup_keeps_recovery_identifiers_if_present():
+    rows = pd.DataFrame([{
+        "odno": "0000000002", "ord_gno_brno": "91252", "orgn_odno": "0000000001",
+        "pdno": "069500", "sll_buy_dvsn_cd": "02", "ord_qty": "1", "tot_ccld_qty": "1",
+        "tot_ccld_amt": "10000", "rmn_qty": "0", "cncl_cfrm_qty": "0",
+        "ord_dt": "20261221", "ord_tmd": "150305", "rvse_cncl_dvsn_cd": "01",
+    }])
+    [row] = parse_orders(rows)
+    assert (row["order_date"], row["order_time"], row["order_kind"]) == ("20261221", "150305", "revise")
 
 
 def _quote(prpr="35200", nav="35000.00", stop="N", stat="00"):
