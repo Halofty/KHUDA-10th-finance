@@ -1,7 +1,9 @@
 # 알림 — settings.yaml의 notify(채널·보낼 이벤트), 주소는 .env (SLACK_WEBHOOK_URL 없으면 출력만)
 # - 보내기 전에 키·토큰·계좌번호를 가린다. 설정이나 환경변수를 통째로 넣지 않는다
 # 이벤트 이름과 짧은 메시지만 전달하고, 외부 알림 실패 시에도 주문을 다시 시도하지 않는다.
+# --check-slack은 운영자가 설정된 Webhook의 접수를 시험할 때만 사용한다.
 
+import argparse
 from collections.abc import Mapping
 import os
 import re
@@ -93,3 +95,26 @@ class Notifier:
                 pass
         self.output(f"[알림 전송 실패] {message}")
         return False
+
+
+def main(argv=None, *, environ=None, output=print, post=None):
+    """명시적으로 요청한 경우 Slack Webhook의 시험 메시지 접수를 확인한다."""
+    parser = argparse.ArgumentParser(description="운영 알림 채널 확인")
+    parser.add_argument("--check-slack", action="store_true", help="설정한 Slack 채널로 시험 메시지 전송")
+    args = parser.parse_args(argv)
+    if not args.check_slack:
+        parser.print_help()
+        return 0
+    environ = os.environ if environ is None else environ
+    if not _slack_webhook(environ.get("SLACK_WEBHOOK_URL", "")):
+        output("Slack Webhook URL이 올바르게 설정되어 있지 않습니다.")
+        return 1
+    notifier = Notifier({"channel": "slack", "on": ["plan"]}, environ=environ, output=output, post=post)
+    if notifier.send("plan", "KHUDA 운영 알림 수신 확인용 테스트"):
+        output("Slack Webhook 요청이 접수되었습니다. 지정 채널에서 수신된 메시지를 확인하세요.")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
