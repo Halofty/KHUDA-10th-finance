@@ -8,6 +8,7 @@
 
 from contextlib import closing
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 import json
 import logging
 from pathlib import Path
@@ -190,6 +191,47 @@ def test_trade_sells_then_buys_and_reconciles(flow):
     assert dict(filled) == {t: q for t, q in run.broker.held.items() if q}
     assert run.broker.cash >= 0 and set(run.broker.order_types) == {"ioc_limit"}
     assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
+
+
+def test_named_strategy_dict_rebalances_five_etfs(flow, monkeypatch):
+    names = {LOSER: "KODEX 반도체", WINNERS[0]: "KODEX 증권", WINNERS[1]: "KODEX 건설",
+             "069500": "KODEX 200", "102110": "TIGER 200", "123450": "가상 ETF"}
+    selected = list(names)[1:]
+    monkeypatch.setitem(SETTINGS["strategy"], "tickers", list(names))
+    monkeypatch.setattr("test_services.CLOSES", pd.DataFrame(10_000, index=CLOSES.index, columns=list(names)))
+    monkeypatch.setattr(services_module, "load_strategy",
+                        lambda name: lambda *args, **kwargs: {names[ticker]: 0.2 for ticker in selected})
+    monkeypatch.setattr(FdrFetcher, "etf_listing", staticmethod(lambda: pd.DataFrame({
+        "ticker": list(names), "name": list(names.values()),
+    })))
+    run = flow(cash=1_200_000, held={LOSER: 5}, execution={**IOC, "limit_band": 0.02})
+    assert run.status == "ok", run.reason
+    assert run.query("SELECT ticker,target_weight FROM targets ORDER BY ticker") == [
+        (ticker, 0 if ticker == LOSER else 0.2) for ticker in sorted(names)
+    ]
+    assert [(o["ticker"], o["side"]) for o in run.broker.orders.values()] == [
+        (LOSER, "sell"), *((ticker, "buy") for ticker in sorted(selected)),
+    ]
+    assert run.broker.held[LOSER] == 0
+    assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
+
+
+@pytest.mark.parametrize(("weights", "version"), [
+    ({"없는 ETF": 0.2}, "named-v1"),
+    ({"KODEX 반도체": Decimal("1.00000000000000000001")}, "named-v1"),
+    ({"KODEX 반도체": -0.1}, "named-v1"),
+    ({"KODEX 반도체": True}, "named-v1"),
+    ({"KODEX 반도체": 0.2}, None),
+])
+def test_invalid_named_strategy_dict_blocks_orders(flow, monkeypatch, weights, version):
+    monkeypatch.setitem(SETTINGS["strategy"], "version", version)
+    monkeypatch.setattr(services_module, "load_strategy", lambda name: lambda *args, **kwargs: weights)
+    monkeypatch.setattr(FdrFetcher, "etf_listing", staticmethod(lambda: pd.DataFrame({
+        "ticker": [LOSER], "name": ["KODEX 반도체"],
+    })))
+    run = flow(held={LOSER: 5})
+    assert run.reason == "TARGETS_INVALID"
+    assert not run.broker.orders and run.broker.held[LOSER] == 5
 
 
 def test_holding_outside_candidates_is_sold(flow):
