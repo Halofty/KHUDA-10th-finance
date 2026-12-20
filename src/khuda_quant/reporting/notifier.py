@@ -2,7 +2,7 @@
 # - 보내기 전에 키·토큰·계좌번호를 가린다. 설정이나 환경변수를 통째로 넣지 않는다
 # 이벤트 이름과 짧은 메시지만 전달하고, 외부 알림 실패 시에도 주문을 다시 시도하지 않는다.
 # --check-slack은 운영자가 설정된 Webhook의 접수를 시험할 때만 사용한다.
-# run_report(실행이 SQLite에 남긴 기록 요약)와 log(경고 로그)는 notify.on에 적었을 때만 보낸다. LogAlerts가 로그를 알림으로 넘긴다.
+# run_report·kpi_report(실행·KPI 요약)와 log(경고 로그)는 notify.on에 적었을 때만 보낸다.
 
 import argparse
 from collections.abc import Mapping
@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import requests
 
 
-OPT_IN = frozenset({"run_report", "log"})  # on에 적어야만 보낸다. 적지 않은 설정의 알림은 전과 같다
+OPT_IN = frozenset({"run_report", "kpi_report", "log"})  # on에 적어야만 보낸다.
 EVENTS = frozenset({"plan", "order", "fill", "error", "mismatch", "skip", "daily_report"}) | OPT_IN
 MASK = "[REDACTED]"
 SECRET_NAMES = (

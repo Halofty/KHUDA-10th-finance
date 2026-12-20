@@ -4,6 +4,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta
 import json
 import sys
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -183,6 +184,34 @@ def test_b9_entry_point_and_two_fills(account, capsys):
     evidence = {row[0]: json.loads(row[1]) for row in con.execute("SELECT kind, payload FROM kpi_observations")}
     assert evidence == {"orders": [], "positions": {"positions": {A: 3}},
                         "position_check": {"expected": {A: 3}, "differences": 0, "baseline_at": MONDAY.isoformat()}}
+
+
+@pytest.mark.parametrize("daily_failed, slack_status", [(False, 200), (True, 200), (False, 500)])
+def test_daily_finishes_before_kpi_slack_publication(account, monkeypatch, daily_failed, slack_status):
+    con, args = account
+    seed(con)
+    posts = []
+    outcome = "failed" if daily_failed else "ok"
+
+    def post(url, *, json, **kwargs):
+        assert con.execute("SELECT status FROM runs WHERE job='daily'").fetchone()[0] == outcome
+        assert con.execute("SELECT count(*) FROM kpi_report_revisions").fetchone()[0] == 1
+        posts.append(json["text"])
+        return SimpleNamespace(status_code=slack_status)
+
+    def make_notifier(config):
+        return Notifier({"channel": "slack", "on": ["kpi_report"]},
+                        environ={"SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/fake"}, post=post)
+
+    monkeypatch.setattr(daily, "Notifier", make_notifier)
+    if daily_failed:
+        def failed_positions(self):
+            raise RuntimeError("가상 조회 실패")
+
+        monkeypatch.setattr(daily.KisBroker, "positions", failed_positions)
+    assert daily.main([*args, "--kpi-report"]) == int(daily_failed)
+    assert len(posts) == 1 and "[kpi_report]" in posts[0]
+    assert con.execute("SELECT status FROM runs WHERE job='daily'").fetchone()[0] == outcome
 
 
 def test_pre_close_capture_distinguishes_empty_orders_from_failed_query(account, monkeypatch):

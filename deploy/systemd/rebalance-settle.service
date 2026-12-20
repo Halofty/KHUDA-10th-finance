@@ -8,5 +8,5 @@ Type=oneshot
 WorkingDirectory=@PROJECT@
 EnvironmentFile=-@PROJECT@/.env
 # rebalance.service와 같은 프로젝트 설정·운용 DB·실행 잠금을 사용한다.
-ExecStart="@PROJECT@/.venv/bin/python" -m jobs.rebalance --env paper --mode settle
+ExecStart="@PROJECT@/.venv/bin/python" -m jobs.rebalance --env paper --mode settle --trigger scheduled
 TimeoutStopSec=300

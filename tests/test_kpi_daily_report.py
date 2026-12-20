@@ -4,9 +4,11 @@ from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import json
+from types import SimpleNamespace
 
 from jobs import kpi_events, kpi_report
 from khuda_quant.reporting.kpi_report import KST, METRICS, build_report
+from khuda_quant.reporting.notifier import Notifier
 from khuda_quant.store import db, kpi
 
 DAY = date(2026, 10, 26)
@@ -178,3 +180,41 @@ def test_cli_json_and_save_only_changed_results(tmp_path, capsys):
     assert report["metrics"]["14"]["status"] == "unmeasurable"
     with closing(db.connect(path)) as connection:
         assert [row[0] for row in connection.execute("SELECT revision FROM kpi_report_revisions ORDER BY revision")] == [1, 2]
+
+
+def test_daily_slack_report_is_saved_before_post_and_skips_identical_revision(tmp_path):
+    path = tmp_path / "operations-paper.sqlite3"
+    with closing(db.connect(path)) as connection:
+        seed_round(connection, DAY)
+    messages = []
+
+    def post(url, *, json, **kwargs):
+        with closing(db.connect(path)) as connection:
+            assert connection.execute("SELECT count(*) FROM kpi_report_revisions").fetchone()[0] == 1
+        messages.append(json["text"])
+        return SimpleNamespace(status_code=200)
+
+    notifier = Notifier({"channel": "slack", "on": ["kpi_report"]},
+                        environ={"SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/fake"}, post=post)
+    for _ in range(2):
+        kpi_report.publish_after_daily(path, "paper", f"{DAY}:daily", notifier, now=at(DAY, 16, 0))
+    assert len(messages) == 1 and f"[kpi_report] {DAY}" in messages[0]
+    assert "목표 체결 완료율 100.00%" in messages[0]
+    with closing(db.connect(path)) as connection:
+        payload = json.loads(connection.execute("SELECT payload FROM kpi_report_revisions").fetchone()[0])
+    assert payload["days"][0]["metrics"]["15"]["status"] == "pass"
+
+
+def test_report_is_saved_without_webhook_and_pre_close_is_excluded(tmp_path):
+    path = tmp_path / "operations-paper.sqlite3"
+    with closing(db.connect(path)) as connection:
+        seed_round(connection, DAY)
+    calls = []
+    notifier = Notifier({"channel": "slack", "on": ["kpi_report"]}, environ={}, post=lambda *a, **kw: calls.append(a))
+    kpi_report.publish_after_daily(path, "paper", f"{DAY}:pre_close", notifier, now=at(DAY, 16, 0))
+    with closing(db.connect(path)) as connection:
+        assert connection.execute("SELECT count(*) FROM kpi_report_revisions").fetchone()[0] == 0
+    kpi_report.publish_after_daily(path, "paper", f"{DAY}:daily", notifier, now=at(DAY, 16, 0))
+    with closing(db.connect(path)) as connection:
+        assert connection.execute("SELECT count(*) FROM kpi_report_revisions").fetchone()[0] == 1
+    assert calls == []

@@ -1,0 +1,10 @@
+[Unit]
+Description=KHUDA pre-close KPI observations
+Wants=network-online.target
+After=network-online.target rebalance-settle.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=@PROJECT@
+EnvironmentFile=-@PROJECT@/.env
+ExecStart="@PROJECT@/.venv/bin/python" -m jobs.daily --env paper --trigger scheduled --capture pre-close

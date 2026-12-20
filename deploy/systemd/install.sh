@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux 사용자 systemd에 모의 계좌 plan, 주문 정리 및 일일 조회 timer를 설치한다.
+# Linux 사용자 systemd에 모의 plan, 주문 정리, 장중 KPI 조회 및 일일 점검 timer를 설치한다.
 set -euo pipefail
 
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -27,19 +27,21 @@ escaped = value.replace("%", "%%")
 target.mkdir(parents=True, exist_ok=True)
 units = {}
 for name in ("rebalance.service", "rebalance.timer", "rebalance-settle.service", "rebalance-settle.timer",
-             "daily.service", "daily.timer"):
+             "daily.service", "daily.timer", "kpi-pre-close.service", "kpi-pre-close.timer"):
     template = (project / "deploy" / "systemd" / name).read_text(encoding="utf-8")
     destination = target / name
     rendered = template.replace("@PROJECT@", escaped)
     if destination.exists():
         existing = destination.read_text(encoding="utf-8")
-        # 직전 버전의 기본 rebalance.service는 자동 갱신한다. 별도 설정은 사용자가 확인한다.
+        # 배포했던 기본 unit의 이전 버전도 갱신할 수 있다.
         compatible = {rendered}
+        if name in {"rebalance.service", "rebalance-settle.service", "daily.service"}:
+            compatible.add(rendered.replace(" --trigger scheduled", "").replace(" --kpi-report", ""))
         if name == "rebalance.service":
             added = {"Wants=network-online.target", "After=network-online.target",
                      "OnFailure=rebalance-settle.service", "TimeoutStopSec=300"}
-            compatible.add("".join(line for line in rendered.splitlines(keepends=True)
-                                   if line.rstrip("\n") not in added))
+            previous = rendered.replace(" --trigger scheduled", "")
+            compatible.add("".join(line for line in previous.splitlines(keepends=True) if line.rstrip("\n") not in added))
         if existing not in compatible:
             raise SystemExit(f"기존 설정을 먼저 확인하세요: {destination}")
     units[destination] = rendered
@@ -48,6 +50,6 @@ for destination, rendered in units.items():
 PY
 
 systemctl --user daemon-reload
-systemctl --user enable --now rebalance.timer rebalance-settle.timer daily.timer
-systemctl --user list-timers rebalance.timer rebalance-settle.timer daily.timer
+systemctl --user enable --now rebalance.timer rebalance-settle.timer daily.timer kpi-pre-close.timer
+systemctl --user list-timers rebalance.timer rebalance-settle.timer daily.timer kpi-pre-close.timer
 echo "로그아웃 후에도 실행하려면 서버 권한을 확인하고 loginctl enable-linger를 설정하세요."

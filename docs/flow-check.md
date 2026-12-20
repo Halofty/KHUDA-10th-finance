@@ -372,7 +372,7 @@ python jobs/rebalance.py --env paper --mode settle    # 실전은 --env live --c
   uv run python -m jobs.kpi_events --help
   ```
 
-- 집계 전에 실제 모의 계좌에서 최초 주문 호가와 정리 후 조회를 확인한다. 보유 비중 계산에 사용할 현금 기준과 시세 원천 갱신 시각의 확보 여부를 확정한다. 예약 실행 및 집계 알림은 지표 계산을 검증한 뒤 연결한다.
+- 실제 모의 계좌에서 최초 주문 호가와 정리 후 조회를 확인한다. 보유 비중 계산에 사용할 현금 기준과 시세 원천 갱신 시각의 확보 여부를 확정한다.
 
 ### 8-7. KPI 모의 시나리오 판정
 
@@ -399,4 +399,16 @@ uv run python -m jobs.kpi_report --env paper --from 2026-12-21 --to 2027-01-08 -
 
 - `config/kpi.yaml`의 iNAV 기준은 ±0.5%다. 신호 마감, 시세 유효시간, Slack 수신 기한, 비중 평가용 현금 필드는 팀이 확정한 값을 입력한다. 원천 시각과 승인 예산·미확정 예약 원금 등의 근거가 누락된 경우 해당 판정은 측정 불가로 남긴다.
 - 03은 15:20 전과 일일 점검 조회를 각각 표시한다. 08·09의 분모는 최초 계획가로 유지하며, 기간 비율은 분자·분모 각각을 합산한다. 13은 필수 시나리오를 고유 ID로 집계하고, 14는 운영 사건과 시험 사건을 따로 표시한다.
-- 15는 기록된 예정표를 기준으로 판정한다. 실행 도구의 `--trigger scheduled`와 `--trigger manual`은 출처 근거로 저장된다. 예약 실행은 KPI 집계 검증 뒤에 연결한다.
+- 15는 기록된 예정표를 기준으로 판정한다. 실행 도구의 `--trigger scheduled`와 `--trigger manual`은 출처 근거로 저장된다.
+
+### 8-9. KPI 예약 실행과 Slack 보고
+
+- `kpi-pre-close.timer`는 평일 15:18:30에 조회 전용 작업을 시작한다. 15:20 전 완료된 조회만 장중 판정에 사용한다. `daily.timer`는 15:40 일일 점검을 시작하고, 점검의 종료 상태를 SQLite에 기록한 뒤 KPI를 집계한다. 실패로 끝난 점검도 확보한 원자료로 집계한다.
+- 기존 `notify.on` 목록에 `kpi_report`를 추가하고, `notify.channel: slack`과 `.env`의 `SLACK_WEBHOOK_URL`을 설정한다. 당일 핵심 KPI와 누적 결과를 보낸다. 누적 시작일은 `config/kpi.yaml`의 `report_from`으로 지정하거나 모의·실전 환경별 최초 예정 회차를 사용한다.
+- Slack 전송에 실패해도 저장한 보고서와 일일 점검 상태를 보존한다. 전송 결과는 `journalctl --user -u daily.service`에서 확인한다. 특정 날짜의 보고를 다시 보내려면 해당 날짜를 지정한다.
+
+  ```bash
+  uv run --env-file .env python -m jobs.kpi_report --env paper --date 2026-12-21 --save --slack
+  ```
+
+- 운영 서버에서 `bash deploy/systemd/install.sh`로 기본 unit을 갱신한다. 계좌 환경이나 DB 경로를 별도로 지정했다면 리밸런싱·정리·KPI 조회·일일 점검의 인자를 함께 맞춘다. 다음 거래일에 `kpi-pre-close.service`의 조회 시각, `daily.service` 종료 상태 및 Slack의 KPI 메시지 도착을 확인한다.

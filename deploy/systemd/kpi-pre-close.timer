@@ -1,0 +1,11 @@
+[Unit]
+Description=KHUDA pre-close KPI observation schedule
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:18:30 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=kpi-pre-close.service
+
+[Install]
+WantedBy=timers.target

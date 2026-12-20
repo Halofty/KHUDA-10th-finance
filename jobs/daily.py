@@ -7,6 +7,7 @@ import argparse
 from contextlib import closing
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -204,16 +205,30 @@ def main(argv=None):
     parser.add_argument("--db", type=Path, help="리밸런싱에 사용한 SQLite 파일")
     parser.add_argument("--capture", choices=("pre-close",), help="장중 주문·잔고·평가 시세 조회만 기록")
     parser.add_argument("--trigger", choices=("scheduled", "manual"), help="실행 출처 기록")
+    parser.add_argument("--kpi-report", action="store_true", help="일일 점검 종료 뒤 KPI 집계 저장 및 알림")
+    parser.add_argument("--kpi-config", type=Path, default=ROOT / "config" / "kpi.yaml", help="KPI 설정 파일")
     args = parser.parse_args(argv)
     settings = yaml.safe_load(args.settings.read_text(encoding="utf-8")) or {}
     if settings.get("paper_only") and args.env == "live":
         parser.error("모의 전용 설정을 실전 환경에서 사용할 수 없습니다")
-    notify = Notifier(settings.get("notify")).send
+    notifier = Notifier(settings.get("notify"))
     path = args.db or ROOT / "data" / f"operations-{args.env}.sqlite3"
+    started, run_id = datetime.now(KST), uuid4().hex
+    result = _run_daily_job(args, settings, path, notifier.send, started, run_id)
+    if args.kpi_report and not args.capture:
+        from jobs.kpi_report import publish_after_daily
+
+        try:
+            publish_after_daily(path, args.env, run_id, notifier, config_path=args.kpi_config, now=datetime.now(KST))
+        except Exception as error:
+            logging.warning("일일 점검 후 KPI 보고 실패: %s", type(error).__name__)
+    return result
+
+
+def _run_daily_job(args, settings, path, notify, started, run_id):
     # 수동 잔고 해결 도중 이전 기준으로 새 불일치를 기록하지 않게 같은 DB의 잠금을 사용한다.
     with execution_lock(reconciliation_lock_path(path)) as acquired, closing(db.connect(path)) as connection:
-        started = datetime.now(KST)
-        day, run_id = started.date(), uuid4().hex
+        day = started.date()
         mode = "pre_close" if args.capture else "daily"
         with db.transaction(connection):
             db.start_run(connection, run_id, started, job="kpi_capture" if args.capture else "daily")

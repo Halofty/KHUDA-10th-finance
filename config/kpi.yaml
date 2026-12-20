@@ -19,4 +19,6 @@ max_quote_age_sec: null
 max_alert_delay_sec: null
 # 계획 시점과 15:20 직전에 동일한 KIS 현금 필드를 평가에 사용한다.
 portfolio_cash_field: null
+# 같은 DB에서 새 운용 기간을 시작할 때 누적 집계 시작일을 지정한다.
+report_from: null
 required_recovery_cases: [lost_response, forced_exit, partial_restart]
