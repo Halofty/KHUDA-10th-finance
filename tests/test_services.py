@@ -35,6 +35,15 @@ CLOSES = pd.read_csv(ROOT / "examples/week2/prices.csv", dtype={"ticker": str}, 
 MONDAY = datetime(2026, 10, 26, 15, 0, tzinfo=services_module.KST)
 LOSER, WINNERS = "091160", ("102970", "117700")
 SETTINGS = yaml.safe_load((ROOT / "tests/fixtures/momentum_mock.yaml").read_text(encoding="utf-8"))
+
+
+def test_default_settings_start_a_paper_run():
+    # 예약 실행(systemd)이 그대로 읽는 config/settings.yaml이 시작 단계 검사를 통과하는지 본다. KIS에는 접속하지 않는다
+    settings = yaml.safe_load((ROOT / "config/settings.yaml").read_text(encoding="utf-8"))
+    assert settings["paper_only"] is True and settings["max_order_krw"] > 0 and settings["max_daily_orders"] > 0
+    KisServices("demo", settings, broker=object())
+    rebalance._check_policy(settings)  # 값이 빠졌으면 StopRun
+    Notifier(settings["notify"])
 # 시험용 설정 파일은 모의 계좌에서도 쓰므로 최유리지정가(BEST)로 남아 있다. 테스트의 기본은 운용 정책인 IOC지정가다
 BEST = SETTINGS["execution"]
 IOC = {"order_type": "ioc_limit", "limit_band": 0.01, "on_unfilled": "cancel", "max_retries": 0}
