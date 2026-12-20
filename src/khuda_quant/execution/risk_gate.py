@@ -91,7 +91,7 @@ def check_order(
         reasons.append("INVALID_ORDER")
     policy = settings.get("execution")
     policy = policy if isinstance(policy, Mapping) else {}
-    if policy.get("order_type") == "limit" and plan.get("limit_price") is None:
+    if policy.get("order_type") in ("limit", "ioc_limit") and plan.get("limit_price") is None:
         reasons.append("LIMIT_PRICE_MISSING")
     if valid_ticker(ticker) and ticker in seen_tickers:
         reasons.append("DUPLICATE_TICKER")

@@ -8,6 +8,7 @@
 #   취소는 남은 수량을 없애는 일이라 STOP이나 한도와 상관없이 보낸다
 # - deadline(15:10)이 지나면 더 정정하지 않고 취소한다. 15:20 종가 동시호가에 걸리지 않게
 # - on_unfilled: reprice(정정, 기본) | cancel(정정 없이 바로 취소) | keep(잔량 그대로 두고 끝)
+# - ioc_limit(IOC지정가)은 잔량을 거래소가 바로 취소하므로 첫 조회에서 끝난다. 대기·정정·취소 요청이 없다
 #
 # 구조
 # - track(broker, connection, plan_id, order_id, order_no, policy, deadline, may_revise): rebalance가 new 주문 접수 뒤 부른다
