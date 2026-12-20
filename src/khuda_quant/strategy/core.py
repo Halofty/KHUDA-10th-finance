@@ -2,6 +2,8 @@
 import numpy as np
 import pandas as pd
 
+from khuda_quant.data.schema import valid_price_ticker
+
 TARGET_COLUMNS = ["as_of", "execution_date", "ticker", "target_weight", "strategy_version"]
 
 
@@ -14,6 +16,15 @@ def check_targets(rows):
         raise ValueError("비어 있는 전략 출력 또는 누락 값")
     for column in ("as_of", "execution_date"):
         targets[column] = pd.to_datetime(targets[column], format="%Y-%m-%d")
+    # 문자열 NaT는 날짜로 변환한 뒤에야 결측값이 된다.
+    if targets[["as_of", "execution_date"]].isna().any().any():
+        raise ValueError("신호 기준일 또는 체결일이 비어 있습니다")
+    if not targets.ticker.map(valid_price_ticker).all():
+        raise ValueError("목표 종목코드는 대문자 또는 숫자로 된 6자리 문자열이어야 합니다")
+    if not targets.strategy_version.map(lambda v: isinstance(v, str) and bool(v.strip())).all():
+        raise ValueError("전략 버전은 공백이 아닌 문자열이어야 합니다")
+    if targets.target_weight.map(lambda v: isinstance(v, (bool, np.bool_))).any():
+        raise ValueError("목표 비중에는 참·거짓을 사용할 수 없습니다")
     weights = pd.to_numeric(targets.target_weight, errors="raise")
     targets["target_weight"] = weights
     # 개별 종목은 0~1로 제한하고, 합계에만 부동소수점 오차를 허용한다.

@@ -9,6 +9,9 @@ from khuda_quant.market_day import next_trading_day
 def generate_targets(prices, sessions, *, candidates=None, lookback=20, top_n=2, invested=0.8):
     if lookback < 1 or not 1 <= top_n <= len(prices.columns) or not 0 < invested <= 1:
         raise ValueError("lookback, top_n 또는 invested 범위 오류")
+    # 기존 0.8 등은 그대로 두고, 서로 다른 투자 비율이 같은 버전명으로 반올림되지 않게 한다.
+    ratio = str(invested).removesuffix(".0")
+    version = f"momentum-{lookback}-{top_n}-{ratio}-v1"
     rows = []
     for execution in sessions:
         monday = execution - pd.Timedelta(days=execution.weekday())
@@ -26,5 +29,5 @@ def generate_targets(prices, sessions, *, candidates=None, lookback=20, top_n=2,
         winners = scores.sort_index().nlargest(top_n).index
         for ticker in prices:
             weight = invested / top_n if ticker in winners else 0
-            rows.append((history.index[-1], execution, ticker, weight, f"momentum-{lookback}-{top_n}-{invested:g}-v1"))
+            rows.append((history.index[-1], execution, ticker, weight, version))
     return pd.DataFrame(rows, columns=TARGET_COLUMNS)
