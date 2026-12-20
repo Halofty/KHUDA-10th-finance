@@ -102,7 +102,7 @@ print(broker.fills(order["order_no"]))
 | 3 | `.env` 권한과 커밋 제외 | `ls -l .env`, `git check-ignore .env` | 주문 | 커밋 제외 확인 (12/19). 권한은 `chmod 600 .env` 권장 |
 | 4 | 실전 호출 간격 | `client.INTERVAL["real"]` = 1/15초. 1번 명령의 "잔고 조회 5회" 시간에 초당 호출 초과 경고가 없는지 | 주문 | 완료 (12/19, 5회 0.33초, 경고 없음) |
 | 5 | 실전 잔고·시세 응답 | 1번 명령에서 시세의 `halted`가 `False`로 나오는지. 보유 종목이 있으면 `sellable`, `value`가 채워지는지 | 주문 | 시세 확인 (12/19). 보유가 없어 잔고 필드는 모의 계좌 확인으로 대신함 |
-| 6 | 체결 정책 확정값 | `settings.yaml` `execution`: `order_type: best_limit`, `fill_wait_sec: 180`, `on_unfilled: reprice`, `max_retries: 3`, `max_nav_gap: 0.005` (전략팀 8-3, 8-8) | 주문 + 운영 | `best_limit` 허용은 됨 (PR #19). `settings.yaml` 입력 남음 |
+| 6 | 체결 정책 확정값 | `settings.yaml` `execution`: `order_type: ioc_limit`, `limit_band: 0.01`, `fill_wait_sec: 30`, `on_unfilled: cancel`, `max_retries: 0`, `max_nav_gap: 0.005` (12/20 결정. 전략팀 8-3 답은 최유리지정가·3분·3회였다) | 주문 + 운영 | 코드는 됨. KIS에서 IOC지정가 확인 남음 (`flow-check.md` B22). `settings.yaml` 입력 남음 |
 | 7 | 확정 전략·종목과 주문 한도 | `settings.yaml`의 `strategy`, `max_order_krw`, `max_daily_orders` 확정값 입력. 한도는 입금액에 맞춘다 | 전략·백테스트, 운영 | 남음 (`flow-check.md` B6) |
 | 8 | 실전용 DB 파일 분리 | 모의와 다른 `--db` 경로 (한 DB는 한 계좌·환경) | 운영 | 남음 |
 | 9 | timer 시각과 실행 인자 | 지금 `rebalance.timer`는 평일 15:00에 그 주 첫 거래일만 `--env paper --mode plan`을 실행한다. 실전은 `--env live --mode trade --confirm-live` (예약할지 사람이 실행할지는 팀 결정). 모의 계좌는 개장일 조회를 지원하지 않아 예약 실행이 건너뛴다 (B17) | 운영 | 남음 |

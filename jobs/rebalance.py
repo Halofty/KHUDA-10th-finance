@@ -194,7 +194,7 @@ def _check_policy(settings):
     # 운용 전략과 체결 정책은 팀이 확정해 명시한 값만 사용한다.
     strategy, policy = settings.get("strategy"), settings.get("execution")
     if (not isinstance(strategy, Mapping) or not strategy.get("name")
-            or not isinstance(policy, Mapping) or policy.get("order_type") not in ("limit", "market", "best_limit")
+            or not isinstance(policy, Mapping) or policy.get("order_type") not in ("limit", "market", "best_limit", "ioc_limit")
             or not integer(policy.get("fill_wait_sec"), 1)
             or policy.get("on_unfilled") not in ("cancel", "reprice", "keep")
             or not integer(policy.get("max_retries")) or type(policy.get("recheck_before_retry")) is not bool):
