@@ -2,7 +2,7 @@
 Description=KHUDA daily check schedule
 
 [Timer]
-OnCalendar=Mon..Fri *-*-* 15:40:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 11:10:00 Asia/Seoul
 AccuracySec=1s
 Persistent=true
 Unit=daily.service
