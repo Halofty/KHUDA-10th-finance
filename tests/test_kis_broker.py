@@ -93,6 +93,18 @@ def test_find_orders_asks_for_the_given_day(monkeypatch):
         ("20261214",) * 2, ("20261214",) * 2, ("20261214",) * 2, (kis_broker.today(),) * 2]
 
 
+@pytest.mark.parametrize("env,order_type,code", [("demo", "ioc_limit", "00"), ("real", "ioc_limit", "11"), ("demo", "best_limit", "03")])
+def test_paper_account_sends_ioc_limit_as_plain_limit_at_the_same_price(monkeypatch, env, order_type, code):
+    sent = {}
+    reply = pd.DataFrame({"ODNO": ["0000012345"], "KRX_FWDG_ORD_ORGNO": ["91252"]})
+    monkeypatch.setattr(kis_broker.client, "call", lambda fn, **kwargs: sent.update(kwargs) or reply)
+    broker = object.__new__(kis_broker.KisBroker)  # 인증 없이 주문 인자만 본다
+    broker.env, broker.trenv, broker._order_cash = env, SimpleNamespace(my_acct="", my_prod=""), None
+    price = 14505 if order_type == "ioc_limit" else 0
+    assert broker.place("102970", "buy", 1, order_type, price) == {"order_no": "0000012345", "org_no": "91252"}
+    assert (sent["ord_dvsn"], sent["ord_unpr"]) == (code, str(price))  # 모의는 IOC를 받지 않아 지정가(00)로, 단가는 그대로
+
+
 def test_no_orders_today():
     assert parse_orders(pd.DataFrame()) == []
 
