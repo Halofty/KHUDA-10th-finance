@@ -9,6 +9,7 @@
 from contextlib import closing
 from datetime import date, datetime, timedelta
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -23,7 +24,8 @@ from khuda_quant.kis import services as services_module
 from khuda_quant.kis.client import KisError, KisUnknown
 from khuda_quant.kis.kis_broker import ioc_limit_price
 from khuda_quant.kis.services import KisServices
-from khuda_quant.reporting.notifier import Notifier
+from khuda_quant.reporting.notifier import LogAlerts, Notifier, redact
+from khuda_quant.reporting.run_report import run_report
 
 ROOT = Path(__file__).resolve().parents[1]
 CLOSES = pd.read_csv(ROOT / "examples/week2/prices.csv", dtype={"ticker": str}, parse_dates=["date"]).pivot(
@@ -569,6 +571,38 @@ def test_connection_failure_is_recorded_and_alerted(tmp_path, monkeypatch):
     assert result.status == "failed" and alerts == ["[error] INTERNAL_ERROR:RuntimeError"]
 
 
+# --- 실행 보고: 실행이 DB에 남긴 기록을 알림 한 건의 글로
+
+def report_of(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "t.sqlite3")) as connection:
+        run_id = connection.execute("SELECT run_id FROM runs").fetchone()[0]
+        return run_id, run_report(connection, run_id, "paper trade")
+
+
+def test_run_report_lists_plans_orders_and_fills_of_the_run(flow, tmp_path):
+    flow(cash=1_200_000, held={LOSER: 5})
+    run_id, report = report_of(tmp_path)
+    assert report.splitlines() == [
+        f"실행 {run_id[:6]} paper trade ok",
+        "목표 091160 0.0%, 102970 40.0%, 117700 40.0%",
+        "091160 매도 5주 @102,060 done | 체결 5주 평균 103,090원",
+        "  15:00:00 new accepted 번호 확인 필요",  # 대역의 주문번호(N1)는 숫자가 아니라서 이렇게 나온다
+        "102970 매수 47주 @14,505 done | 체결 47주 평균 14,365원",
+        "  15:00:00 new accepted 번호 확인 필요",
+        "117700 매수 113주 @6,125 done | 체결 113주 평균 6,065원",
+        "  15:00:00 new accepted 번호 확인 필요",
+        "잔고 대조 차이 0건",
+    ]
+    assert redact(report, {}) == report  # 금액·시각이 계좌번호 가림(8자리 숫자)에 걸리지 않는다
+
+
+def test_run_report_shows_why_plans_were_blocked(flow, tmp_path):
+    flow(nav_gap=0.01)
+    run_id, report = report_of(tmp_path)
+    assert report.splitlines()[0] == f"실행 {run_id[:6]} paper trade skipped PLAN_GATE_BLOCKED"
+    assert "102970 매수 55주 @14,505 blocked (NAV_GAP_LIMIT)" in report
+
+
 # --- 실행 진입점
 
 def test_cli_connects_adapter_for_selected_env(tmp_path, monkeypatch):
@@ -582,6 +616,22 @@ def test_cli_connects_adapter_for_selected_env(tmp_path, monkeypatch):
     path.write_text(yaml.safe_dump(SETTINGS), encoding="utf-8")
     assert rebalance.main(["--settings", str(path), "--db", str(tmp_path / "t.sqlite3")]) == 0
     assert isinstance(seen["services"], KisServices) and seen["services"].broker_env == "demo" and seen["mode"] == "plan"
+
+
+def test_cli_sends_run_report_and_warning_logs_when_listed(tmp_path, capsys):
+    settings = yaml.safe_load((ROOT / "tests/fixtures/week2_operations.yaml").read_text(encoding="utf-8"))
+    path = tmp_path / "settings.yaml"
+    path.write_text(yaml.safe_dump({**settings, "notify": {"on": ["run_report", "log"]}}, allow_unicode=True), encoding="utf-8")
+    try:
+        assert rebalance.main(["--input", str(ROOT / "tests/fixtures/week2_operations.json"), "--settings", str(path),
+                               "--db", str(tmp_path / "t.sqlite3")]) == 0
+        logging.warning("KIS 주문 거절: %s", "주문가능금액 초과")
+    finally:  # main이 건 처리기를 다음 테스트에 남기지 않는다
+        for handler in [h for h in logging.root.handlers if isinstance(h, LogAlerts)]:
+            logging.root.removeHandler(handler)
+    out = capsys.readouterr().out
+    assert "[run_report] 실행 " in out and " paper plan ok\n" in out and "000002 매수 1주 @15,000 planned" in out
+    assert "[log] KIS 주문 거절: 주문가능금액 초과" in out
 
 
 @pytest.mark.parametrize("change", [

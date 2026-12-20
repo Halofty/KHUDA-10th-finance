@@ -39,7 +39,8 @@ import yaml
 from khuda_quant.execution.order_planner import target_shares
 from khuda_quant.execution.risk_gate import check_order, estimated_amount, integer, money, valid_ticker
 from khuda_quant.market_day import is_trading_day, parse_order_window
-from khuda_quant.reporting.notifier import Notifier, format_order_number
+from khuda_quant.reporting.notifier import LogAlerts, Notifier, format_order_number
+from khuda_quant.reporting.run_report import run_report
 from khuda_quant.store import db
 from khuda_quant.store.locking import execution_lock
 
@@ -805,9 +806,17 @@ def main(argv=None, *, services=None):
                 parser.error(str(exc))
         db_path = args.db or ROOT / "data" / f"operations-{args.env}.sqlite3"
         notifier = Notifier(settings.get("notify"))
+    if "log" in notifier.events:  # 화면에만 남던 경고 로그도 알림으로 보낸다
+        logging.getLogger().addHandler(LogAlerts(notifier))
     result = run_rebalance(services, settings=settings, db_path=db_path, lock_path=ROOT / "data" / "rebalance.lock",
                            stop_path=ROOT / "STOP", env=args.env, mode=args.mode, confirm_live=args.confirm_live,
                            execution_date=day, notifier=notifier)
+    if "run_report" in notifier.events:  # 이 실행이 DB에 남긴 기록을 알림으로도 보낸다. 실패해도 실행 결과는 그대로다
+        try:
+            with closing(db.connect(db_path)) as connection:
+                notifier.send("run_report", run_report(connection, result.run_id, f"{args.env} {args.mode}"))
+        except Exception as error:
+            logging.warning("실행 보고 실패: %s", type(error).__name__)
     print(f"run_id={result.run_id} status={result.status} reason={result.reason or '-'}")
     return 0 if result.status == "ok" or (args.mode == "settle" and result.status == "locked") else 1
 

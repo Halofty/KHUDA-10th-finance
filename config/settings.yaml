@@ -23,6 +23,7 @@
 # - notify: 알림 대상 (주소·토큰은 .env)
 #     channel: slack                      # slack | stdout
 #     on: [order, fill, error, mismatch, skip, daily_report]
+#     # on에 적어야만 보내는 것: run_report(실행이 끝나면 그 실행의 DB 기록 요약 한 건), log(경고 로그. KIS 거절 사유 등)
 
 # 전략팀 요구사항 명세의 주문 가능 시간. 기본 모의 plan timer는 첫 거래일 15:00에 실행한다.
 order_window: "09:15~15:10"
