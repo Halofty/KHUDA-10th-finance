@@ -222,7 +222,7 @@ class _Run:
         self.deferred_tickers = set()  # iNAV 초과 또는 당일 재주문 대상이 아닌 종목은 보류한다.
         self.previous_tickers = set()
         self.rejected_reorders = {}
-        self.resuming_rejections = False
+        self.resuming_failed_orders = False
 
     def now(self):
         return _local_now(self.clock)
@@ -285,12 +285,12 @@ class _Run:
         for plan in sorted(plans, key=lambda p: p["side"] != "sell"):
             ticker = plan["ticker"]
             resume = self.can_resume_rejected(plan) and ticker not in duplicates
-            previous_order = (self.resuming_rejections and ticker in self.previous_tickers
+            previous_order = (self.resuming_failed_orders and ticker in self.previous_tickers
                               and not resume and ticker not in duplicates and plan["quantity"] > 0)
             if plan["quantity"] == 0:
                 reasons = ["DUPLICATE_TICKER"] if ticker in duplicates else []
             elif previous_order:
-                # 거절을 해결하고 재실행한 경우 이미 처리한 종목은 보류하고 재주문 대상·아직 주문하지 않은 종목을 진행한다.
+                # 거절 또는 응답 유실을 해결한 뒤에는 이미 요청한 종목을 보류하고 미요청 종목을 진행한다.
                 reasons = ["DUPLICATE_TICKER"]
             else:
                 quote = self.services.quote(ticker) if fresh else self.market["quotes"].get(ticker)
@@ -387,7 +387,7 @@ class _Run:
     def retry_order_reasons(self, plan, quote, account):
         count, seen = db.daily_order_usage(self.connection, self.day, same_plan_id=plan["plan_id"])
         # 수동 재실행한 계획도 최초 거절을 포함한 당일 주문 횟수를 모두 센다. 같은 종목의 이번 계획 잔량만 허용한다.
-        if self.resuming_rejections and plan["ticker"] in self.previous_tickers:
+        if self.resuming_failed_orders and plan["ticker"] in self.previous_tickers:
             seen.discard(plan["ticker"])
         return check_order(
             plan, quote=quote, execution_date=self.day, settings=self.settings, stop_path=self.stop_path,
@@ -426,43 +426,71 @@ class _Run:
             with db.transaction(self.connection):
                 db.set_gate_result(self.connection, plan["plan_id"], ["STOP_FILE"])
             raise StopRun("STOP_FILE", "failed")
-        report = self.send_order(plan)
-        if self.settings["execution"]["order_type"] == "ioc_limit":
-            self.reorder_ioc(plan, report)
+        return self.send_order(plan)
 
-    def reorder_ioc(self, plan, report):
-        """취소 확정 잔량만 같은 지정가로 재주문한다. 앞선 주문의 체결 여부가 불명확하면 진입하지 않는다."""
+    def submit_phase(self, plans):
+        """매도와 매수 각 단계에서 최초 IOC 주문을 모두 처리한 뒤 잔량을 순차적으로 재주문한다."""
         policy = self.settings["execution"]
-        interval = policy.get("ioc_reorder_interval_sec", IOC_REORDER_INTERVAL_SEC)
+        if policy["order_type"] != "ioc_limit":
+            for plan in plans:
+                self.submit(plan)
+            return
+        interval = timedelta(seconds=policy.get("ioc_reorder_interval_sec", IOC_REORDER_INTERVAL_SEC))
         _, end = parse_order_window(self.settings["order_window"])
         deadline = datetime.combine(self.day, end, KST)
+        pending = []
+        for plan in plans:
+            report = self.submit(plan)
+            if report is not None and report.get("ioc_cancelled_qty"):
+                pending.append((plan, report, self.now() + interval))
+
+        # 다른 종목을 주문하는 동안 흐른 시간도 종목별 재주문 간격에 포함한다.
         for _ in range(policy.get("ioc_max_reorders", IOC_MAX_REORDERS)):
-            remaining = plan["quantity"] - db.filled_quantity_for_plan(self.connection, plan["plan_id"])
-            if (remaining <= 0 or not integer(report.get("ioc_cancelled_qty"), 1)
-                    or report["ioc_cancelled_qty"] != remaining
-                    or not self.may_reorder_ioc(plan["ticker"]) or self.now() + timedelta(seconds=interval) >= deadline):
-                return
-            # IOC가 끝난 뒤 10초 이상 기다리고, 새 주문 직전 최신 시세와 잔고를 점검한다.
-            getattr(self.services, "sleep", time.sleep)(interval)
-            if not self.may_reorder_ioc(plan["ticker"]):
-                return
-            retry = {**plan, "quantity": remaining}  # 최초 limit_price는 변경하지 않는다.
-            try:
-                account = self.account(ticker=plan["ticker"])
-                quote = self.services.quote(plan["ticker"])
-            except Exception:
-                self.notifier.send("error", f'{plan["ticker"]} IOC 재주문 차단 RETRY_ACCOUNT_OR_QUOTE_UNAVAILABLE')
-                return
-            reasons = self.retry_order_reasons(retry, quote, account)
-            reasons.extend(self.target_quantity_reasons(
-                retry, account, {row["ticker"]: row["target_weight"] for row in self.targets}, quote,
-            ))
-            if reasons:
-                self.notifier.send("skip", f'{plan["ticker"]} IOC 재주문 차단 {", ".join(reasons)}')
-                return
-            if not self.may_reorder_ioc(plan["ticker"]):
-                return
-            report = self.send_order(plan, quantity=remaining)
+            if not pending:
+                break
+            next_round = []
+            for plan, report, ready_at in pending:
+                report = self.reorder_ioc(plan, report, ready_at, deadline)
+                if report is not None and report.get("ioc_cancelled_qty"):
+                    next_round.append((plan, report, self.now() + interval))
+            pending = next_round
+
+    def reorder_ioc(self, plan, report, ready_at, deadline):
+        """앞 주문의 자동 취소가 확인된 잔량만 최초 지정가로 한 번 더 주문한다."""
+        remaining = plan["quantity"] - db.filled_quantity_for_plan(self.connection, plan["plan_id"])
+        if (remaining <= 0 or not integer(report.get("ioc_cancelled_qty"), 1)
+                or report["ioc_cancelled_qty"] != remaining
+                or not self.may_reorder_ioc(plan["ticker"]) or ready_at >= deadline):
+            return
+        wait = (ready_at - self.now()).total_seconds()
+        if wait > 0:
+            getattr(self.services, "sleep", time.sleep)(wait)
+        if self.now() < ready_at or not self.may_reorder_ioc(plan["ticker"]):
+            return
+        retry = {**plan, "quantity": remaining}  # 최초 limit_price는 변경하지 않는다.
+        try:
+            account = self.account(ticker=plan["ticker"])
+            quote = self.services.quote(plan["ticker"])
+        except Exception:
+            self.notifier.send("error", f'{plan["ticker"]} IOC 재주문 차단 RETRY_ACCOUNT_OR_QUOTE_UNAVAILABLE')
+            return
+        # 최초 지정가 안의 시세 변동은 검산된 계획의 미체결 잔량으로 처리한다.
+        # 최신 시세의 iNAV·거래 가능 상태·주문 금액 및 현재 가용 자원은 다시 검사한다.
+        reasons = self.retry_order_reasons(retry, quote, account)
+        if not reasons:
+            current, limit = money(quote["price"]), money(retry["limit_price"])
+            outside_limit = current > limit if retry["side"] == "buy" else current < limit
+            if outside_limit:
+                # 지정가 밖으로 움직인 시세에서는 기존 목표 수량 검산도 적용한다.
+                reasons.extend(self.target_quantity_reasons(
+                    retry, account, {row["ticker"]: row["target_weight"] for row in self.targets}, quote,
+                ))
+        if reasons:
+            self.notifier.send("skip", f'{plan["ticker"]} IOC 재주문 차단 {", ".join(reasons)}')
+            return
+        if not self.may_reorder_ioc(plan["ticker"]):
+            return
+        return self.send_order(plan, quantity=remaining)
 
     def send_order(self, plan, *, quantity=None):
         request = plan if quantity is None else {**plan, "quantity": quantity}
@@ -594,7 +622,12 @@ class _Run:
             raise StopRun("UNRESOLVED_ORDERS")
         _, self.previous_tickers = db.daily_order_usage(self.connection, self.day)
         self.rejected_reorders = db.rejected_reorder_plans(self.connection, self.day)
-        self.resuming_rejections = bool(self.rejected_reorders)
+        # 이전 주문 종료 및 잔고 대조가 확인된 경우에만 여기까지 도달한다.
+        policy = self.settings.get("execution")
+        self.resuming_failed_orders = bool(self.rejected_reorders) or (
+            isinstance(policy, Mapping) and policy.get("order_type") == "ioc_limit"
+            and db.last_order_run_was_unknown(self.connection, self.day)
+        )
         self.market = self.services.refresh_prices(self.day, self.settings)
         if not isinstance(self.market, Mapping) or not isinstance(self.market.get("quotes"), Mapping):
             raise StopRun("MARKET_INPUT_INVALID")
@@ -628,15 +661,13 @@ class _Run:
             raise StopRun("PLAN_GATE_BLOCKED")
         sells = [p for p in plans if p["side"] == "sell"]
         try:
-            for plan in sells:
-                self.submit(plan)
+            self.submit_phase(sells)
             # 매도가 끝난 실제 잔고·주문 가능 금액으로 매수 계획을 다시 받는다.
             updated = self.account(snapshot=True)
             buys, blocked = self.recalculate_buys(plans, updated)
             if blocked:
                 raise StopRun("BUY_GATE_BLOCKED", "failed")
-            for plan in buys:
-                self.submit(plan)
+            self.submit_phase(buys)
         except BaseException as exc:
             # 어떤 이유로 멈추든 남은 주문부터 정리한다. 모두 확정됐으면 잔고를 대조한다.
             self.connection.rollback()
