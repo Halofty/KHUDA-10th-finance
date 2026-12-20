@@ -1,14 +1,14 @@
 # 체결 확인 — 접수된 주문 하나를 끝날 때까지 지켜보고, 미체결 잔량은 정책대로 정정·취소한다
 # - 정책(전략팀 답, docs/strategy-requirements.md 8-3·8-4): 최유리지정가, fill_wait_sec(3분) 기다린 뒤
 #   잔량이 있으면 최유리지정가로 정정(= 취소 후 재주문, 새 주문번호), max_retries번까지. 그래도 남으면 취소하고 현금 보유
-#   정정을 쓰는 이유: store는 계획 하나에 new 주문을 한 번만 허용하고, 다시 낸 주문은 revise로 기록한다
+#   최유리지정가의 잔량 정정은 revise로 기록한다. IOC 재주문은 종료 확인 후 실행부가 별도 new 요청으로 기록한다
 # - 정정 직전마다 broker.quote로 다시 확인: 거래정지이거나 iNAV 괴리가 ±max_nav_gap(0.5%) 밖이거나 조회 실패면
 #   정정하지 않고 취소 (2026-11-30 결정: 재주문마다 확인. 매도에도 적용할지는 미정이라 임시로 매도·매수 모두)
 # - 정정도 새 주문이므로 보내기 직전에 may_revise(STOP 파일, 하루 주문 한도)와 마감 시각을 다시 본다. 걸리면 취소한다
 #   취소는 남은 수량을 없애는 일이라 STOP이나 한도와 상관없이 보낸다
 # - deadline(15:10)이 지나면 더 정정하지 않고 취소한다. 15:20 종가 동시호가에 걸리지 않게
 # - on_unfilled: reprice(정정, 기본) | cancel(정정 없이 바로 취소) | keep(잔량 그대로 두고 끝)
-# - ioc_limit(IOC지정가)은 잔량을 거래소가 바로 취소하므로 첫 조회에서 끝난다. 대기·정정·취소 요청이 없다
+# - ioc_limit(IOC지정가)은 거래소의 잔량 자동 취소가 확인되면 종료하며, 실행부에 확인된 취소·거절 수량을 돌려준다
 #
 # 구조
 # - track(broker, connection, plan_id, order_id, order_no, policy, deadline, may_revise): rebalance가 new 주문 접수 뒤 부른다
@@ -41,7 +41,7 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from khuda_quant.execution.risk_gate import nav_gap_reasons
+from khuda_quant.execution.risk_gate import integer, nav_gap_reasons
 from khuda_quant.kis.client import KisError, KisUnknown
 from khuda_quant.store import db
 
@@ -128,7 +128,10 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
            before_retry=None, may_send_retry=None, may_revise=None) -> dict:
     on_unfilled = policy.get("on_unfilled", "reprice")
     retries = 0
-    ticker, side = connection.execute("SELECT ticker, side FROM order_plans WHERE plan_id=?", (plan_id,)).fetchone()
+    ticker, side, plan_quantity = connection.execute(
+        "SELECT ticker,side,quantity FROM order_plans WHERE plan_id=?", (plan_id,),
+    ).fetchone()
+    new_quantities = {o["id"]: db.new_order_quantity(o, plan_quantity) for o in db.orders_for_plan(connection, plan_id)}
 
     def poll(current):
         try:
@@ -139,22 +142,28 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
         if status is None:  # 접수 직후 아직 조회에 안 보일 수 있다
             return None
         today = f"{clock():%Y%m%d}"
-        if (status["ticker"], status["side"], status.get("order_date", today)) != (ticker, side, today):
+        if (not isinstance(status, Mapping) or status.get("order_no") != current["order_no"]
+                or (status.get("ticker"), status.get("side"), status.get("order_date", today)) != (ticker, side, today)
+                or not valid_fill_quantities(status, plan_quantity, new_quantities.get(current["order_id"]))):
             logging.warning("체결 조회 응답이 우리 주문과 다름, 다음 주기에 다시 조회: %s", current["order_no"])
             return None
         current.update(org_no=status["org_no"], seen=status)
         _save_new_fills(connection, current["order_id"], current["order_no"], status, clock())
         return status
 
-    def report(complete):
+    def report(complete, *, terminal=None, auto_cancelled=False):
         for order in orders[:-1]:  # 정정 직전 체결분을 그때 조회하지 못했으면 여기서 채운다. 확인 못 하면 완료가 아니다
             complete = poll(order) is not None and complete
         totals = [_recorded(connection, o["order_id"]) for o in orders]
         rows = connection.execute(
             "SELECT fill_seq, quantity, price, filled_at FROM fills WHERE order_id=? ORDER BY filled_at", (order_id,),
         ).fetchall()
-        return {"complete": complete, "fills": [dict(row) for row in rows],
-                "filled_qty": sum(q for q, _ in totals), "filled_amt": round(sum(a for _, a in totals))}
+        result = {"complete": complete, "fills": [dict(row) for row in rows],
+                  "filled_qty": sum(q for q, _ in totals), "filled_amt": round(sum(a for _, a in totals))}
+        if complete and terminal is not None and policy.get("order_type") == "ioc_limit":
+            result["ioc_cancelled_qty"] = terminal.get("cancelled_qty", 0) if auto_cancelled else 0
+            result["ioc_rejected_qty"] = terminal.get("rejected_qty", 0)
+        return result
 
     def retry_ready():
         return clock() < deadline and (may_send_retry is None or may_send_retry())
@@ -177,7 +186,7 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
                 break
             sleep(POLL_SEC)
         if status is not None and _closed(status):
-            return report(True)
+            return report(True, terminal=status, auto_cancelled=True)
         status = status or current.get("seen")  # 마지막 조회만 실패했으면 그 전에 본 상태로 정한다
         if current["org_no"] is None:
             return report(False)  # 조직번호를 몰라 취소할 수 없음 → 사람이 확인
@@ -204,7 +213,7 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
         # 취소 뒤(거절이면 그 사이 전량 체결됐을 수 있음): 끝난 것이 확인될 때까지
         for _ in range(CANCEL_CONFIRM_POLLS):
             if (status := poll(current)) is not None and _closed(status):
-                return report(True)
+                return report(True, terminal=status)
             sleep(POLL_SEC)
         return report(False)
 
@@ -215,30 +224,55 @@ def _accepted(connection, plan_id) -> list[tuple[int, str]]:
 
 
 def _closed(row) -> bool:
-    return row["remaining_qty"] == 0 < row["qty"] == row["filled_qty"] + row["cancelled_qty"] + row["rejected_qty"]
+    return row["remaining_qty"] == 0 < row["qty"] == row["filled_qty"] + row.get("cancelled_qty", 0) + row.get("rejected_qty", 0)
 
 
-def _placed_near(row, requested_at) -> bool:
+def valid_fill_quantities(row, plan_quantity, requested_quantity=None) -> bool:
+    qty = row.get("qty")
+    parts = (row.get("filled_qty"), row.get("remaining_qty"), row.get("cancelled_qty", 0), row.get("rejected_qty", 0))
+    return (integer(qty, 1) and all(integer(part) for part in parts) and sum(parts) <= qty <= plan_quantity
+            and (requested_quantity is None or qty == requested_quantity))
+
+
+def prior_new_orders_closed(executions) -> bool:
+    # 새로운 IOC 주문을 내기 전 이전 주문은 종료되어야 한다. 정정으로 연결된 원주문은 예외다.
+    return all(_closed(row) for (_, row), (next_order, _) in zip(executions, executions[1:])
+               if next_order["kind"] == "new")
+
+
+def mark_confirmed_rejection(connection, order, row):
+    if order["kind"] == "new" and _closed(row) and row.get("rejected_qty", 0) > 0:
+        db.mark_broker_rejected(connection, order["id"])
+
+
+def _placed_near(row, requested_at, *, after=False) -> bool:
     try:
         placed = datetime.strptime(row["order_date"] + row["order_time"], "%Y%m%d%H%M%S").replace(tzinfo=KST)
     except (KeyError, ValueError):  # 시각을 모르면 우리 주문이라고 할 수 없다
         return False
-    return abs((placed - datetime.fromisoformat(requested_at)).total_seconds()) <= MATCH_SEC
+    requested = datetime.fromisoformat(requested_at)
+    if after:
+        return 0 <= (placed - requested.replace(microsecond=0)).total_seconds() <= MATCH_SEC
+    return abs((placed - requested).total_seconds()) <= MATCH_SEC
 
 
 def _sync_requests(connection, plan_id, quantity, rows, at, live) -> bool:
     # KIS 주문 목록에 맞춰 요청 기록을 정한다: 응답을 못 받은 요청(한 계획에 최대 1건)의 접수 여부,
     # 그리고 기록하지 못하고 보낸 요청(DB 오류 때의 긴급 취소). 아직 정할 수 없으면 False
-    requests = connection.execute("SELECT id, kind, status, order_no, requested_at FROM orders WHERE plan_id=?", (plan_id,)).fetchall()
+    requests = db.orders_for_plan(connection, plan_id)
     pending = next((r for r in requests if r["status"] in ("requested", "unknown")), None)
     accepted = _accepted(connection, plan_id)
-    parent = accepted[-1][1] if accepted else ""
+    # IOC 재주문은 이전 주문과 별개인 신규 주문이다. 실제로 보낸 요청 수량으로 식별한다.
+    new_pending = pending is not None and pending["kind"] == "new"
+    parent = accepted[-1][1] if accepted and not new_pending else ""
+    requested_quantity = db.new_order_quantity(pending, quantity) if new_pending else quantity
     if not pending and not parent:
         return True
     known = {r["order_no"] for r in requests}
     similar = [row for row in rows.values() if row["orig_order_no"] == parent and row["order_no"] not in known
-               and (parent or row["qty"] == quantity)]
-    found = [row for row in similar if parent or _placed_near(row, pending["requested_at"])]
+               and not db.order_number_used(connection, at.astimezone(KST).date(), row["order_no"])
+               and (parent or row["qty"] == requested_quantity)]
+    found = [row for row in similar if parent or _placed_near(row, pending["requested_at"], after=bool(accepted))]
     original = rows.get(parent)
     if len(found) > 1 or (found and parent and (original is None or original["remaining_qty"] > 0)):
         return False  # 어느 것인지 모르거나, 원주문에 아직 반영되지 않음
@@ -285,13 +319,21 @@ def settle(broker, connection, plan_id, *, cancel, clock=lambda: datetime.now(KS
         at = clock() if live else ordered
         if not _sync_requests(connection, plan_id, quantity, rows, at, live):
             continue
-        orders = _accepted(connection, plan_id)
-        if any(order_no not in rows for _, order_no in orders):
+        orders = [o for o in db.orders_for_plan(connection, plan_id) if o["status"] == "accepted" and o["kind"] != "cancel"]
+        if any(o["order_no"] not in rows for o in orders):
             continue
-        for order_id, order_no in orders:
-            _save_new_fills(connection, order_id, order_no, rows[order_no], at)
-        left = [rows[order_no] for _, order_no in orders if rows[order_no]["remaining_qty"] > 0]
-        if not live or not orders or (not left and _closed(rows[orders[-1][1]])):
+        executions = [(o, rows[o["order_no"]]) for o in orders]
+        if (any(not valid_fill_quantities(row, quantity, db.new_order_quantity(o, quantity)) for o, row in executions)
+                or not prior_new_orders_closed(executions)):
+            continue
+        with db.transaction(connection):
+            for order, row in executions:
+                db.record_cumulative_fill(connection, order["id"], order["order_no"], row["filled_qty"], row["filled_amt"], at)
+                mark_confirmed_rejection(connection, order, row)
+            if db.filled_quantity_for_plan(connection, plan_id) > quantity:
+                raise ValueError("복원한 체결 수량이 계획을 초과합니다")
+        left = [row for _, row in executions if row["remaining_qty"] > 0]
+        if not live or not orders or (not left and _closed(executions[-1][1])):
             with db.transaction(connection):
                 db.finish_plan(connection, plan_id)
             return True
