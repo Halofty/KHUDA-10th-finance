@@ -62,6 +62,10 @@ CREATE TABLE IF NOT EXISTS orders (
     order_no TEXT, -- 응답 전에는 NULL. 요청 기록을 먼저 남긴 뒤 응답으로 채운다.
     requested_at TEXT NOT NULL,
     responded_at TEXT,
+    -- 같은 IOC 계획에서 신규 주문을 다시 낼 때 실제 요청한 잔량을 보존한다. 이전 DB·정정·취소는 NULL을 허용한다.
+    requested_quantity INTEGER CHECK (requested_quantity IS NULL OR (typeof(requested_quantity) = 'integer' AND requested_quantity > 0)),
+    -- 증권사의 명시적 거절과 조회 지연 등으로 미접수 처리한 기록을 구별한다.
+    broker_rejected INTEGER NOT NULL DEFAULT 0 CHECK (broker_rejected IN (0, 1)),
     UNIQUE (id, order_no) -- fills에서 내부 ID와 증권사 번호의 조합을 함께 확인하기 위한 키
 );
 

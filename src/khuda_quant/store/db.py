@@ -5,6 +5,7 @@
 """
 
 from collections.abc import Iterator
+from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import date, datetime
 import json
@@ -29,11 +30,34 @@ def connect(path: str | Path) -> sqlite3.Connection:
         # 이 파일과 같은 폴더의 SQL을 실행한다. CREATE TABLE IF NOT EXISTS가 기존 기록을 보존한다.
         schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         connection.executescript(schema)
+        _migrate_order_columns(connection)
     except BaseException:
         # 스키마 생성 실패나 사용자 중단 시, 사용할 수 없는 DB 연결이 남지 않도록 닫는다.
         connection.close()
         raise
     return connection
+
+
+def _migrate_order_columns(connection):
+    # 기존 운용 DB에서도 주문·체결 이력을 보존하면서 B19의 요청 수량과 거절 근거를 기록한다.
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(orders)")}
+    if {"requested_quantity", "broker_rejected"} <= columns:
+        return
+    try:
+        # 두 프로세스가 오래된 DB를 동시에 열어도 하나씩 스키마를 갱신한다.
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(orders)")}
+        if "requested_quantity" not in columns:
+            connection.execute("ALTER TABLE orders ADD COLUMN requested_quantity INTEGER "
+                               "CHECK (requested_quantity IS NULL OR "
+                               "(typeof(requested_quantity) = 'integer' AND requested_quantity > 0))")
+        if "broker_rejected" not in columns:
+            connection.execute("ALTER TABLE orders ADD COLUMN broker_rejected INTEGER NOT NULL "
+                               "DEFAULT 0 CHECK (broker_rejected IN (0, 1))")
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
 
 
 @contextmanager
@@ -171,15 +195,16 @@ def record_order_request(connection, plan_id: str, requested_at: datetime, *, ki
     if not connection.in_transaction:
         raise RuntimeError("요청 기록은 transaction() 안에서 먼저 확정해야 합니다")
     result = connection.execute(
-        "INSERT INTO orders (plan_id, kind, status, requested_at) "
-        "SELECT plan_id, ?, 'requested', ? FROM order_plans WHERE plan_id=? AND status=? "
+        "INSERT INTO orders (plan_id, kind, status, requested_at, requested_quantity) "
+        "SELECT plan_id, ?, 'requested', ?, CASE WHEN ?='new' THEN quantity END "
+        "FROM order_plans WHERE plan_id=? AND status=? "
         "AND (? != 'new' OR (quantity > 0 AND gate_result='[]' "
         "AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.plan_id=order_plans.plan_id))) "
         "AND (? = 'new' OR (EXISTS (SELECT 1 FROM orders WHERE orders.plan_id=order_plans.plan_id "
         "AND kind IN ('new','revise') AND status='accepted' AND order_no IS NOT NULL) "
         "AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.plan_id=order_plans.plan_id "
         "AND status IN ('requested','unknown'))))",
-        (kind, requested_at.isoformat(), plan_id, status, kind, kind),
+        (kind, requested_at.isoformat(), kind, plan_id, status, kind, kind),
     )
     if result.rowcount != 1:
         raise ValueError("요청 가능한 주문 계획이 없습니다")
@@ -187,18 +212,56 @@ def record_order_request(connection, plan_id: str, requested_at: datetime, *, ki
     return result.lastrowid
 
 
-def record_order_response(connection, order_id: int, status: str, *, order_no=None, responded_at=None) -> None:
+def record_ioc_reorder_request(connection, plan_id: str, requested_at: datetime, quantity: int) -> int:
+    """종료된 IOC 주문과 동일한 계획에서 확인된 미체결 수량만 신규 요청으로 기록한다."""
+    if not connection.in_transaction:
+        raise RuntimeError("요청 기록은 transaction() 안에서 먼저 확정해야 합니다")
+    plan = connection.execute(
+        "SELECT p.quantity,p.limit_price FROM order_plans p JOIN runs r USING(run_id) "
+        "WHERE p.plan_id=? AND p.status='done' AND r.status='running' AND p.gate_result='[]'",
+        (plan_id,),
+    ).fetchone()
+    orders = orders_for_plan(connection, plan_id)
+    if (plan is None or plan["limit_price"] is None or not orders
+            or orders[-1]["kind"] != "new" or orders[-1]["status"] != "accepted"
+            or orders[-1]["broker_rejected"]
+            or any(o["status"] in ("requested", "unknown") for o in orders)
+            or isinstance(quantity, bool) or not isinstance(quantity, Integral) or quantity <= 0
+            or quantity != plan["quantity"] - filled_quantity_for_plan(connection, plan_id)):
+        raise ValueError("재주문 가능한 IOC 계획이 없습니다")
+    result = connection.execute(
+        "INSERT INTO orders (plan_id,kind,status,requested_at,requested_quantity) "
+        "VALUES (?,'new','requested',?,?)", (plan_id, requested_at.isoformat(), int(quantity)),
+    )
+    connection.execute("UPDATE order_plans SET status='sent' WHERE plan_id=?", (plan_id,))
+    return result.lastrowid
+
+
+def record_order_response(connection, order_id: int, status: str, *, order_no=None, responded_at=None,
+                          broker_rejected=False) -> None:
     # 접수와 체결은 별개다. 접수 번호 없이 accepted로 확정하지 않는다.
     if status not in ("accepted", "rejected", "unknown") or (
         status == "accepted" and (not isinstance(order_no, str) or not order_no.strip())
     ):
         raise ValueError("잘못된 주문 응답")
+    if broker_rejected and status != "rejected":
+        raise ValueError("명시적 거절의 주문 상태가 잘못됐습니다")
     result = connection.execute(
-        "UPDATE orders SET status=?, order_no=?, responded_at=? WHERE id=? AND status IN ('requested','unknown')",
-        (status, order_no, None if responded_at is None else responded_at.isoformat(), order_id),
+        "UPDATE orders SET status=?, order_no=?, responded_at=?, broker_rejected=? "
+        "WHERE id=? AND status IN ('requested','unknown')",
+        (status, order_no, None if responded_at is None else responded_at.isoformat(), int(broker_rejected), order_id),
     )
     if result.rowcount != 1:
         raise ValueError("응답을 반영할 주문이 없습니다")
+
+
+def mark_broker_rejected(connection, order_id: int) -> None:
+    """접수 이후 체결 조회에서 확인된 거절도 별도 표시한다."""
+    result = connection.execute(
+        "UPDATE orders SET broker_rejected=1 WHERE id=? AND kind='new' AND status='accepted'", (order_id,),
+    )
+    if result.rowcount != 1:
+        raise ValueError("거절을 확인할 신규 주문이 없습니다")
 
 
 def finish_plan(connection, plan_id: str) -> None:
@@ -407,6 +470,43 @@ def daily_order_usage(connection, day: date, *, same_plan_id=None) -> tuple[int,
     return len(rows), {row[0] for row in rows if row[1] != same_plan_id}
 
 
+def daily_new_order_count(connection, day: date, ticker: str) -> int:
+    # IOC 신규 재주문 한도에는 거절·미확인 요청도 포함한다. 일일 전체 한도는 daily_order_usage가 따로 센다.
+    return connection.execute(
+        "SELECT count(*) FROM orders o JOIN order_plans p USING(plan_id) "
+        "WHERE p.ticker=? AND o.kind='new' AND "
+        "(date(o.requested_at,'+9 hours')=? OR date(o.requested_at) IS NULL)", (ticker, day.isoformat()),
+    ).fetchone()[0]
+
+
+def rejected_reorder_plans(connection, day: date) -> dict[str, dict]:
+    """명시적으로 거절된 종목의 최초 계획, 당일 누적 체결과 시도 횟수를 복원한다."""
+    history = defaultdict(list)
+    rows = connection.execute(
+        "SELECT o.*, p.ticker,p.side,p.quantity,p.limit_price,p.status AS plan_status, "
+        "r.status AS run_status,r.skip_reason,date(o.requested_at,'+9 hours') AS request_day "
+        "FROM orders o JOIN order_plans p USING(plan_id) JOIN runs r USING(run_id) "
+        "WHERE date(o.requested_at,'+9 hours')=? OR date(o.requested_at) IS NULL ORDER BY o.id",
+        (day.isoformat(),),
+    ).fetchall()
+    for row in rows:
+        history[row["ticker"]].append(row)
+    eligible = {}
+    for ticker, requests in history.items():
+        first, last = requests[0], requests[-1]
+        # 이전 버전의 DB는 최초 주문이 확실히 거절된 실행(ORDER_REJECTED)으로 구별한다.
+        explicit = last["broker_rejected"] or (last["status"] == "rejected" and last["skip_reason"] == "ORDER_REJECTED")
+        if (last["kind"] != "new" or not explicit or last["run_status"] != "failed"
+                or any(r["status"] in ("requested", "unknown") or r["plan_status"] != "done"
+                       or r["request_day"] is None or r["side"] != first["side"] for r in requests)):
+            continue
+        filled = sum(filled_quantity_for_plan(connection, plan_id) for plan_id in {r["plan_id"] for r in requests})
+        eligible[ticker] = {"side": first["side"], "quantity": max(0, first["quantity"] - filled),
+                            "limit_price": first["limit_price"],
+                            "attempts": sum(r["kind"] == "new" for r in requests)}
+    return eligible
+
+
 def pending_order_plans(connection) -> list[dict]:
     rows = connection.execute(
         "SELECT p.* FROM order_plans p WHERE p.status='sent' OR EXISTS ("
@@ -441,6 +541,11 @@ def orders_for_plan(connection, plan_id: str) -> list[dict]:
     return [dict(row) for row in connection.execute(
         "SELECT * FROM orders WHERE plan_id=? ORDER BY id", (plan_id,),
     )]
+
+
+def new_order_quantity(order, plan_quantity):
+    # 기존 DB는 신규 주문이 계획당 한 번이라 계획 수량을 사용했다. 정정·취소는 잔량 전체 요청이다.
+    return (order["requested_quantity"] or plan_quantity) if order["kind"] == "new" else None
 
 
 def order_number_used(connection, day: date, order_no: str) -> bool:

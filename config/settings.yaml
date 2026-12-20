@@ -15,6 +15,8 @@
 #     fill_wait_sec: 30                   # 체결 결과가 조회될 때까지 기다리는 시간(초). best_limit은 180
 #     on_unfilled: cancel                 # ioc_limit은 cancel만. best_limit은 reprice(정정 후 재주문)·keep(유지)도 가능
 #     max_retries: 0                      # 정정 횟수. ioc_limit은 0, best_limit은 3
+#     ioc_max_reorders: 3                 # IOC 취소 확정 잔량의 추가 신규 주문 횟수. 당일 종목별 최초·수동 재실행 포함 최대 4회 요청
+#     ioc_reorder_interval_sec: 10         # 이전 IOC 종료 확인 후 대기(초). 재주문 시 최초 지정가 유지
 #     recheck_before_retry: true          # 정정 전 iNAV 확인, 잔고 재점검 연동은 후속 합의/검증
 #     max_nav_gap: 0.005                  # 현재가/iNAV-1의 절대값 상한 (0.5%)
 #   운용 전략 및 한도와 함께 검토 후 실제 설정을 활성화한다.

@@ -49,6 +49,44 @@ def record_fill(connection, order_id, *, order_no="0000123", fill_seq="1", quant
     )
 
 
+def test_existing_database_migrates_order_audit_columns(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    schema = Path(db.__file__).with_name("schema.sql").read_text(encoding="utf-8")
+    previous_schema = "\n".join(line for line in schema.splitlines()
+                                if not line.strip().startswith(("requested_quantity INTEGER", "broker_rejected INTEGER")))
+    with closing(sqlite3.connect(path)) as previous:
+        previous.executescript(previous_schema)
+        seed_plan(previous)
+        order_id = request_order(previous)
+        previous.execute("UPDATE orders SET status='accepted',order_no='0000123' WHERE id=?", (order_id,))
+        record_fill(previous, order_id)
+        previous.commit()
+    with closing(connect(path)) as restored:
+        order = db.orders_for_plan(restored, "plan-1")[0]
+        assert order["requested_quantity"] is None and order["broker_rejected"] == 0
+        assert db.new_order_quantity(order, 2) == 2
+        assert db.filled_quantity_for_plan(restored, "plan-1") == 1
+
+
+def test_ioc_reorder_records_residual_quantity_for_the_same_plan(connection):
+    seed_plan(connection)
+    connection.execute("UPDATE order_plans SET limit_price=70000 WHERE plan_id='plan-1'")
+    now = datetime.fromisoformat("2026-11-20T09:10:01+09:00")
+    with transaction(connection):
+        first = db.record_order_request(connection, "plan-1", now)
+        db.record_order_response(connection, first, "accepted", order_no="0000123", responded_at=now)
+        record_fill(connection, first)
+        db.finish_plan(connection, "plan-1")
+    with pytest.raises(ValueError), transaction(connection):
+        db.record_ioc_reorder_request(connection, "plan-1", now, 2)
+    with transaction(connection):
+        db.record_ioc_reorder_request(connection, "plan-1", now, 1)
+    assert [o["requested_quantity"] for o in db.orders_for_plan(connection, "plan-1")] == [2, 1]
+    assert db.has_unresolved_orders(connection)
+    with pytest.raises(ValueError), transaction(connection):
+        db.record_ioc_reorder_request(connection, "plan-1", now, 1)
+
+
 def test_connect_creates_operational_tables(tmp_path):
     # 없는 폴더에 DB를 처음 열어도 운영 테이블과 외래 키 검사가 준비되어야 한다.
     with closing(connect(tmp_path / "nested" / "operations.sqlite3")) as connection:
