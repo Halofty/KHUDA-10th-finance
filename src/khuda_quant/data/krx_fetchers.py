@@ -25,7 +25,16 @@ class KrxFetcher:
         return _daily(bars, {"종가": "close"}, start, end)
 
     def etf_pdf(self, ticker, as_of):
-        return _fields(self.api.get_etf_portfolio_deposit_file(ticker, _date(as_of)), {"비중": "weight_pct"})
+        pdf = _fields(self.api.get_etf_portfolio_deposit_file(ticker, _date(as_of)), {"비중": "weight_pct"})
+        # 숫자로 받은 종목코드의 선행 0을 복원한다. 기타 자산 표기는 그대로 둔다.
+        codes = pdf.index.astype("string").str.strip()
+        if codes.isna().any() or (codes == "").any():
+            raise ValueError("ETF 구성 종목코드에 빈 값이 있습니다.")
+        pdf.index = pd.Index([c.zfill(6) if c.isascii() and c.isdigit() else c for c in codes],
+                             name=pdf.index.name)
+        if pdf.index.has_duplicates:
+            raise ValueError("표준화한 ETF 구성 종목코드가 중복됩니다.")
+        return pdf
 
 
 def _date(value):

@@ -6,6 +6,8 @@
 
 
 #저장필요한 도구들 .. 
+from contextlib import ExitStack
+from shutil import copy2
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -20,19 +22,41 @@ def save_prices(result, root: Path, filename: str) -> Path:      #원본과 표�
     collected = datetime.now(timezone.utc).isoformat().encode()
     raw_path = root / "raw" / result.provider.replace(":", "_") / filename
     std_path = root / "std" / filename
-    for path, data, version in (              
-        (raw_path, result.raw, b"raw"),
-        (std_path, result.data, SCHEMA_VERSION.encode()),
-    ):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        table = pa.Table.from_pandas(data)
-        metadata = dict(table.schema.metadata or {})
-        metadata.update(source=result.provider.encode(), collected_at=collected, schema_version=version)
-        with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
-            temp_path = Path(temporary.name)
-        try:
+    # 두 파일을 전부 쓴 다음에만 게시한다. 두 번째 교체가 실패하면 원본도 복구한다.
+    with ExitStack() as cleanup:
+        def stage(path, data, version):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            table = pa.Table.from_pandas(data)
+            metadata = dict(table.schema.metadata or {})
+            metadata.update(source=result.provider.encode(), collected_at=collected, schema_version=version)
+            with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+                temp_path = Path(temporary.name)
+            cleanup.callback(temp_path.unlink, missing_ok=True)
             pq.write_table(table.replace_schema_metadata(metadata), temp_path)
-            temp_path.replace(path)
+            return temp_path
+
+        raw_temp = stage(raw_path, result.raw, b"raw")
+        std_temp = stage(std_path, result.data, SCHEMA_VERSION.encode())
+        backup = None
+        if raw_path.exists():
+            backup = raw_temp.with_suffix(".backup")
+            try:
+                copy2(raw_path, backup)
+            except BaseException:
+                backup.unlink(missing_ok=True)
+                raise
+        try:
+            raw_temp.replace(raw_path)
+            try:
+                std_temp.replace(std_path)
+            except BaseException:
+                if backup is None:
+                    raw_path.unlink(missing_ok=True)
+                else:
+                    backup.replace(raw_path)
+                raise
         finally:
-            temp_path.unlink(missing_ok=True)
+            # 복구 자체가 실패하면 백업을 보존한다.
+            if backup is not None and (raw_temp.exists() or not std_temp.exists()):
+                backup.unlink(missing_ok=True)
     return std_path

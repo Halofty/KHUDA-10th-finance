@@ -7,19 +7,12 @@
 #준비물!
 from dataclasses import dataclass   #데이터담는 클래스.. FetchResult 만들 때 사용
 
-import re
-
 import FinanceDataReader as fdr   #주가데이터가져오는 라이브러리
 import pandas as pd
 
-from .schema import COLUMNS, OHLCV      #schema.py에서 열 이름과 시세 열 5개
+from .schema import COLUMNS, OHLCV, valid_price_ticker      #schema.py에서 열 이름과 시세 열 5개
 
 PROVIDER = "FinanceDataReader"
-
-
-def valid_price_ticker(ticker):
-    """C4. 후보 ETF 파일과 같은 6자리 형식. 앞자리 0도 보존한다."""
-    return isinstance(ticker, str) and re.fullmatch(r"[A-Z0-9]{6}", ticker) is not None
 
 
 @dataclass(frozen=True)           #아래적힌 항목들.. 받아 객체 만듦
@@ -38,7 +31,8 @@ class FdrFetcher:                     #시세수집에 필요한 함수들 모�
 
     @staticmethod            #조회할 종목과 날짜 정리 (오류있는가?)
     def transform_query(ticker, start, end):
-        ticker = ticker.strip()            
+        if isinstance(ticker, str):
+            ticker = ticker.strip()
         if not valid_price_ticker(ticker):  # 길이 6, ASCII 숫자 또는 영문 대문자여야 함
             raise ValueError("ticker는 숫자와 영문 대문자로 된 6자리 문자열이어야 합니다.")
         dates = pd.to_datetime([start, end], format="%Y-%m-%d")  
@@ -57,6 +51,14 @@ class FdrFetcher:                     #시세수집에 필요한 함수들 모�
         bars = raw.rename(columns=str.lower).loc[:, list(OHLCV)].copy()
         for name in OHLCV:
             bars[name] = pd.to_numeric(bars[name], errors="coerce")
-        bars.insert(0, "date", pd.to_datetime(raw.index).date)
+        # 8자리 숫자를 나노초로 해석해 1970년이 되는 것을 막는다.
+        if pd.api.types.is_numeric_dtype(raw.index.dtype):
+            dates = raw.index.astype(str)
+            if not dates.str.fullmatch(r"[0-9]{8}").all():
+                raise ValueError("숫자 시세 날짜는 YYYYMMDD 형식이어야 합니다.")
+            dates = pd.to_datetime(dates, format="%Y%m%d")
+        else:
+            dates = pd.to_datetime(raw.index, errors="raise")
+        bars.insert(0, "date", dates.date)
         bars = bars.reset_index(drop=True).assign(ticker=ticker, source=PROVIDER)
         return FetchResult(bars.loc[:, list(COLUMNS)], PROVIDER, (), raw)
