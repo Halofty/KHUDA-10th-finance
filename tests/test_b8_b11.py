@@ -30,7 +30,7 @@ def options(tmp_path):
 
 
 @pytest.mark.parametrize("stamp", ["2026-12-21T15:16:00+09:00", "2026-12-20T15:16:00+09:00",
-                                  "2027-03-01T15:16:00+09:00"])
+                                  "2028-01-03T15:16:00+09:00"])
 def test_settle_without_pending_orders_needs_no_service_or_calendar(options, stamp):
     args, messages = options
     result = rebalance.run_rebalance(None, **{**args, "clock": lambda: datetime.fromisoformat(stamp)}, mode="settle")
@@ -66,7 +66,7 @@ def test_persistent_settle_recovers_previous_day_even_outside_calendar(options):
         def holdings(self):
             return {"069500": {"qty": 1}}
 
-    later = datetime.fromisoformat("2027-03-02T10:00:00+09:00")
+    later = datetime.fromisoformat("2028-01-03T10:00:00+09:00")
     adapter = services_module.KisServices("demo", {}, settle_only=True, broker=PriorDayBroker(),
                                            clock=lambda: later, sleep=lambda _: None)
     result = rebalance.run_rebalance(adapter, **{**args, "clock": lambda: later}, mode="settle")
