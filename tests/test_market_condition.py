@@ -17,14 +17,17 @@ def condition(tmp_path):
     database = tmp_path / "operations-paper.sqlite3"
     alerts, calls = [], []
 
-    def run(job, stamp, *, answer=True):
+    def run(job, stamp, *, answer=True, env="live"):
         def holiday(day):
             calls.append(day)
             if isinstance(answer, Exception):
                 raise answer
             return answer
+        args = [job, "--settings", str(settings), "--db", str(database), "--stop-path", str(tmp_path / "STOP")]
+        if env is not None:
+            args += ["--env", env]
         return main(
-            [job, "--settings", str(settings), "--db", str(database), "--stop-path", str(tmp_path / "STOP")],
+            args,
             clock=lambda: datetime.fromisoformat(stamp), holiday_check=holiday,
             notifier=Notifier(environ={}, output=alerts.append),
         )
@@ -55,9 +58,10 @@ def test_first_session_after_holiday_and_daily_share_cache(condition, session):
     ("daily", "2027-02-09T15:40:00+09:00", 1, "NON_TRADING_DAY"),
     ("daily", "2027-03-01T15:40:00+09:00", 255, "HOLIDAY_YEAR_UNSUPPORTED"),
 ])
-def test_skips_are_saved_without_kis_call(condition, job, stamp, code, reason):
+@pytest.mark.parametrize("env", ["paper", "live"])
+def test_skips_are_saved_without_kis_call(condition, job, stamp, code, reason, env):
     run, records, calls, alerts = condition
-    assert run(job, stamp) == code
+    assert run(job, stamp, env=env) == code
     assert records() == [(job, "skipped", reason)] and not calls
     assert reason in alerts[0]
 
@@ -78,3 +82,20 @@ def test_unconfirmed_holiday_can_be_rechecked_without_leaking_error(condition):
     assert run("daily", "2026-10-26T15:40:00+09:00") == 0
     assert records() == [("rebalance", "skipped", "KIS_HOLIDAY_UNAVAILABLE")]
     assert len(calls) == 2 and "secret" not in alerts[0]
+
+
+@pytest.mark.parametrize("env", [None, "paper"])
+def test_paper_reservations_use_calendar_without_kis(condition, tmp_path, env):
+    run, records, calls, alerts = condition
+    assert run("rebalance", "2026-10-26T15:00:00+09:00", answer=RuntimeError(), env=env) == 0
+    assert run("daily", "2026-10-26T15:40:00+09:00", answer=RuntimeError(), env=env) == 0
+    assert not records() and not calls and not alerts
+    with closing(db.connect(tmp_path / "operations-paper.sqlite3")) as connection:
+        assert connection.execute("SELECT count(*) FROM market_day_checks").fetchone()[0] == 0
+
+
+def test_paper_rebalance_still_checks_stop(condition, tmp_path):
+    (tmp_path / "STOP").touch()
+    run, records, calls, _ = condition
+    assert run("rebalance", "2026-10-26T15:00:00+09:00", env="paper") == 1
+    assert records() == [("rebalance", "skipped", "STOP_FILE")] and not calls
