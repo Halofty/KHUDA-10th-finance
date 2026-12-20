@@ -21,6 +21,7 @@ from khuda_quant.kis.kis_broker import KisBroker
 from khuda_quant.market_day import is_rebalance_day, is_trading_day
 from khuda_quant.reporting.notifier import Notifier
 from khuda_quant.store import db
+from khuda_quant.store.locking import execution_lock, reconciliation_lock_path
 
 ROOT = Path(__file__).resolve().parents[1]
 KST = ZoneInfo("Asia/Seoul")
@@ -34,6 +35,10 @@ def scheduled_today(day):
 
 def expected_positions(connection):
     """주문 전 수량에 해당 실행의 체결만 한 번 반영한다."""
+    # B18. 운영자가 확인한 실잔고는 그 이후 새 주문이 생기기 전까지 대조 기준으로 사용한다.
+    confirmed = db.manually_confirmed_positions(connection)
+    if confirmed is not None:
+        return confirmed
     # B12. 주문 요청이 있는 실행을 우선한다. 일부 체결 후 실패한 실행도 포함한다.
     # 주문 기록이 없으면 대조한 리밸런싱 잔고를 우선하고, 그 기록도 없으면 최근 잔고를 쓴다.
     last = connection.execute("""
@@ -138,10 +143,15 @@ def main(argv=None):
         parser.error("모의 전용 설정을 실전 환경에서 사용할 수 없습니다")
     notify = Notifier(settings.get("notify")).send
     path = args.db or ROOT / "data" / f"operations-{args.env}.sqlite3"
-    with closing(db.connect(path)) as connection:
+    # 수동 잔고 해결 도중 이전 기준으로 새 불일치를 기록하지 않게 같은 DB의 잠금을 사용한다.
+    with execution_lock(reconciliation_lock_path(path)) as acquired, closing(db.connect(path)) as connection:
         started = datetime.now(KST)
         day, run_id = started.date(), uuid4().hex
         db.start_run(connection, run_id, started, job="daily")
+        if not acquired:
+            db.finish_run(connection, run_id, "locked", datetime.now(KST), "RECONCILIATION_LOCKED")
+            notify("error", "DAILY_RECONCILIATION_LOCKED")
+            return 1
         try:
             if not is_trading_day(day):
                 db.finish_run(connection, run_id, "skipped", datetime.now(KST), "MARKET_CLOSED")

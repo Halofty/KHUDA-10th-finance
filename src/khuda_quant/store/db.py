@@ -44,8 +44,9 @@ def transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     if connection.in_transaction:
         raise RuntimeError("이미 트랜잭션이 진행 중입니다")
     # BEGIN부터 commit/rollback까지의 SQL들을 하나의 작업 단위로 묶는다.
-    connection.execute("BEGIN")
     try:
+        # BEGIN 직후 중단되어도 같은 예외 처리에서 열린 트랜잭션을 되돌린다.
+        connection.execute("BEGIN")
         # 여기서 호출한 쪽의 with 블록을 실행한다. 정상 종료하면 아래 commit()으로 돌아온다.
         yield connection
         connection.commit()
@@ -346,6 +347,57 @@ def record_recovery_check(connection, run_id: str, checked_at: datetime, differe
     record_reconciliation(connection, run_id, checked_at, differences)
 
 
+def open_reconciliations(connection) -> list[dict]:
+    """운영자가 확인해야 하는 잔고 대조 기록을 조회한다."""
+    rows = connection.execute(
+        "SELECT c.reconciliation_id,c.run_id,c.checked_at,c.differences,r.job,r.status AS run_status "
+        "FROM reconciliations c JOIN runs r ON r.run_id=c.run_id "
+        "WHERE c.status='open' ORDER BY c.reconciliation_id"
+    )
+    return [dict(row) for row in rows]
+
+
+def resolve_reconciliation(connection, reconciliation_id: int, note: str,
+                           confirmed_positions: dict[str, int], resolved_at: datetime) -> None:
+    """사람이 확인한 잔고와 해결 사유를 함께 기록한다. 주문·체결 기록은 보존한다."""
+    if not connection.in_transaction:
+        raise RuntimeError("잔고 해결 기록은 transaction 안에서 저장해야 합니다")
+    if not isinstance(note, str) or not note.strip():
+        raise ValueError("해결 사유를 입력해야 합니다")
+    if not isinstance(confirmed_positions, dict) or any(
+        not isinstance(ticker, str) or type(quantity) is not int or quantity <= 0
+        for ticker, quantity in confirmed_positions.items()
+    ):
+        raise ValueError("확인한 보유 수량이 유효하지 않습니다")
+    # 정리되지 않은 주문을 잔고 차이 해결만으로 통과시키지 않는다.
+    if has_unresolved_orders(connection):
+        raise ValueError("미완료 주문을 먼저 정리하고 체결 여부를 확인하세요")
+    result = connection.execute(
+        "UPDATE reconciliations SET status='resolved', resolved_note=? "
+        "WHERE reconciliation_id=? AND status='open' AND EXISTS ("
+        "SELECT 1 FROM runs r WHERE r.run_id=reconciliations.run_id AND r.status!='running')",
+        (note.strip(), reconciliation_id),
+    )
+    if result.rowcount != 1:
+        raise ValueError("해결 가능한 대조 기록이 없거나 실행이 아직 종료되지 않았습니다")
+    # 기존 차이 내역과 해결 당시 잔고를 구별해 보관하고 현재까지 기록된 주문 ID를 남긴다.
+    connection.execute(
+        "INSERT INTO reconciliation_resolutions(reconciliation_id,resolved_at,confirmed_positions,last_order_id) "
+        "SELECT ?,?,?,coalesce(max(id),0) FROM orders",
+        (reconciliation_id, resolved_at.isoformat(), json.dumps(confirmed_positions, ensure_ascii=False)),
+    )
+
+
+def manually_confirmed_positions(connection) -> dict[str, int] | None:
+    """수동 대조 이후 새 주문이 없는 동안 확인한 실제 잔고를 기준으로 반환한다."""
+    row = connection.execute(
+        "SELECT confirmed_positions FROM reconciliation_resolutions "
+        "WHERE resolution_id=(SELECT max(resolution_id) FROM reconciliation_resolutions) "
+        "AND last_order_id=(SELECT coalesce(max(id),0) FROM orders)"
+    ).fetchone()
+    return json.loads(row[0]) if row is not None else None
+
+
 def daily_order_usage(connection, day: date, *, same_plan_id=None) -> tuple[int, set[str]]:
     # 같은 계획의 정정에서도 건수는 모두 세고, 중복 종목 검사에서만 해당 계획을 제외한다.
     rows = connection.execute(
@@ -371,11 +423,13 @@ def has_unresolved_orders(connection) -> bool:
 
 def interrupted_unreconciled_runs(connection) -> set[str]:
     # 중단되거나 실패한 실행의 주문을 나중에 정리해도 잔고 대조가 남을 수 있다.
+    # 과거에 해결한 기록이 있더라도 새 미해결 대조가 남은 실행은 계속 차단한다.
     return {row[0] for row in connection.execute(
         "SELECT r.run_id FROM runs r WHERE r.job='rebalance' AND r.status='failed' "
-        "AND EXISTS (SELECT 1 FROM orders o JOIN order_plans p ON o.plan_id=p.plan_id "
+        "AND (EXISTS (SELECT 1 FROM reconciliations c WHERE c.run_id=r.run_id AND c.status='open') "
+        "OR (EXISTS (SELECT 1 FROM orders o JOIN order_plans p ON o.plan_id=p.plan_id "
         "WHERE p.run_id=r.run_id AND (r.skip_reason='INTERRUPTED_PREVIOUS_RUN' OR o.status='accepted')) "
-        "AND NOT EXISTS (SELECT 1 FROM reconciliations c WHERE c.run_id=r.run_id AND c.status='resolved')"
+        "AND NOT EXISTS (SELECT 1 FROM reconciliations c WHERE c.run_id=r.run_id AND c.status='resolved')))"
     )}
 
 

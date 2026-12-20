@@ -5,6 +5,12 @@ import os
 from pathlib import Path
 
 
+def reconciliation_lock_path(database_path):
+    """같은 DB의 일일 점검과 수동 잔고 해결 작업을 직렬화한다."""
+    path = Path(database_path).resolve()
+    return path.with_suffix(path.suffix + ".reconciliation.lock")
+
+
 @contextmanager
 def execution_lock(path):
     path = Path(path)

@@ -104,6 +104,16 @@ CREATE TABLE IF NOT EXISTS reconciliations (
     CHECK (status != 'resolved' OR length(trim(coalesce(resolved_note, ''))) > 0)
 );
 
+-- 운영자가 실제 잔고를 확인하고 불일치를 해결한 시점의 전체 수량과 이후 비교 기준을 보존한다.
+-- 원래 대조 내역과 주문·체결은 수정하지 않으며, 새 주문이 생기면 기존 주문 기준으로 다시 비교한다.
+CREATE TABLE IF NOT EXISTS reconciliation_resolutions (
+    resolution_id INTEGER PRIMARY KEY,
+    reconciliation_id INTEGER NOT NULL UNIQUE REFERENCES reconciliations(reconciliation_id),
+    resolved_at TEXT NOT NULL,
+    confirmed_positions TEXT NOT NULL,
+    last_order_id INTEGER NOT NULL CHECK (last_order_id >= 0)
+);
+
 -- 거래일마다 KIS 개장일 조회 성공 결과를 보존해 두 예약 작업이 함께 재사용한다.
 CREATE TABLE IF NOT EXISTS market_day_checks (
     day TEXT PRIMARY KEY NOT NULL,
