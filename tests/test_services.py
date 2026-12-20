@@ -632,6 +632,182 @@ def test_first_order_is_blocked_when_price_is_far_from_nav(flow):
     assert all("NAV_GAP_LIMIT" in reasons for reasons in gate_results(run).values())
 
 
+def nav_gaps_for(monkeypatch, gaps, *, after=0):
+    """특정 종목의 시세 조회에만 괴리율을 넣는다. after로 최초 계획/전송/정정 시점을 구분한다."""
+    original = KisDouble.quote
+    calls = {}
+
+    def quote(broker, ticker):
+        result = original(broker, ticker)
+        calls[ticker] = calls.get(ticker, 0) + 1
+        if ticker in gaps and calls[ticker] > after:
+            result["nav_gap"] = gaps[ticker]
+        return result
+
+    monkeypatch.setattr(KisDouble, "quote", quote)
+
+
+@pytest.mark.parametrize("mode", ["plan", "trade"])
+@pytest.mark.parametrize("gap", [0.006, -0.006])
+@pytest.mark.parametrize("deferred", WINNERS)
+def test_nav_gap_defers_only_the_affected_buy(flow, monkeypatch, mode, gap, deferred):
+    allowed = next(ticker for ticker in WINNERS if ticker != deferred)
+    nav_gaps_for(monkeypatch, {deferred: gap})
+    run = flow(mode)
+    assert run.status == "ok", run.reason
+    assert gate_results(run) == {deferred: ["NAV_GAP_LIMIT"], allowed: []}
+    assert run.query(f"SELECT status FROM order_plans WHERE ticker='{deferred}'") == [("blocked",)]
+    assert run.alerts.count(f"[skip] {deferred} buy 보류 NAV_GAP_LIMIT") == 1
+    assert dict(run.query("SELECT ticker,target_weight FROM targets")) == {LOSER: 0, **dict.fromkeys(WINNERS, 0.4)}
+    if mode == "trade":
+        assert set(order["ticker"] for order in run.broker.orders.values()) == {allowed}
+        assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
+        price = run.broker._price(allowed)
+        assert run.broker.held[allowed] <= (800_000 + price - 1) // price
+    else:
+        assert not run.broker.orders
+
+
+def test_nav_gap_sell_leaves_position_and_buys_use_actual_cash(flow, monkeypatch):
+    nav_gaps_for(monkeypatch, {LOSER: 0.006})
+    cash = 3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), WINNERS[0]]) + 2 * int(
+        CLOSES.loc[pd.Timestamp(MONDAY.date()), WINNERS[1]])
+    run = flow(held={LOSER: 10}, cash=cash)
+    assert run.status == "ok", run.reason
+    assert run.broker.held == {LOSER: 10, WINNERS[0]: 3, WINNERS[1]: 2}
+    assert run.broker.cash == 0
+    assert gate_results(run)[LOSER] == ["NAV_GAP_LIMIT"]
+    assert all(order["side"] == "buy" for order in run.broker.orders.values())
+    assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
+
+
+@pytest.mark.parametrize("mode", ["plan", "trade"])
+def test_nav_deferred_buy_does_not_reserve_other_symbols_cash(flow, monkeypatch, mode):
+    first, second = WINNERS
+    nav_gaps_for(monkeypatch, {LOSER: 0.006, first: -0.006})
+    # 처음 계산은 첫 후보의 3주에만 현금을 배정한다. 보류 뒤 두 번째 후보에게 실제 현금을 배정한다.
+    cash = 3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), first])
+    run = flow(mode, held={LOSER: 10}, cash=cash)
+    assert run.status == "ok", run.reason
+    quantity = cash // run.broker._price(second)
+    assert run.query(f"SELECT quantity,status FROM order_plans WHERE ticker='{second}'") == [
+        (quantity, "done" if mode == "trade" else "planned")]
+    assert run.query(f"SELECT quantity,status FROM order_plans WHERE ticker='{first}'") == [(3, "blocked")]
+    assert run.broker.held[LOSER] == 10
+    if mode == "trade":
+        assert run.broker.held[second] == quantity
+        assert run.broker.cash == cash - quantity * run.broker._price(second)
+        assert {order["ticker"] for order in run.broker.orders.values()} == {second}
+    else:
+        assert not run.broker.orders
+
+
+def test_zero_quantity_buy_is_nav_checked_when_cash_becomes_available(flow, monkeypatch):
+    first, second = WINNERS
+    nav_gaps_for(monkeypatch, {second: 0.006})
+    cash = 3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), first])
+    run = flow(held={LOSER: 10}, cash=cash)
+    assert run.status == "ok", run.reason
+    [(quantity, status)] = run.query(f"SELECT quantity,status FROM order_plans WHERE ticker='{second}'")
+    assert quantity > 0 and status == "blocked"
+    assert {order["ticker"] for order in run.broker.orders.values()} == {LOSER, first}
+    assert gate_results(run)[second] == ["NAV_GAP_LIMIT"]
+
+
+def test_recalculated_buy_with_unknown_tradability_still_blocks(flow, monkeypatch):
+    first, second = WINNERS
+    original = KisDouble.quote
+
+    def quote(broker, ticker):
+        result = original(broker, ticker)
+        if ticker == second:
+            result.update(nav_gap=0.006, halted=None)
+        return result
+
+    monkeypatch.setattr(KisDouble, "quote", quote)
+    cash = 3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), first])
+    run = flow(held={LOSER: 10}, cash=cash)
+    assert run.reason == "BUY_GATE_BLOCKED", run.reason
+    assert {order["ticker"] for order in run.broker.orders.values()} == {LOSER}
+    assert "TRADABILITY_UNKNOWN" in gate_results(run)[second]
+
+
+@pytest.mark.parametrize("deferred", [LOSER, *WINNERS])
+def test_nav_gap_crossing_at_submission_defers_only_that_symbol(flow, monkeypatch, deferred):
+    # 계획에서는 정상이고 최초 주문 바로 전 조회에서만 괴리율이 한도를 벗어난다.
+    nav_gaps_for(monkeypatch, {deferred: -0.006}, after=1)
+    run = flow(held={LOSER: 5}, cash=1_200_000)
+    assert run.status == "ok", run.reason
+    assert {order["ticker"] for order in run.broker.orders.values()} == {LOSER, *WINNERS} - {deferred}
+    assert run.query(f"SELECT status FROM order_plans WHERE ticker='{deferred}'") == [("blocked",)]
+    assert gate_results(run)[deferred] == ["NAV_GAP_LIMIT"]
+    assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
+
+
+def test_nav_deferred_order_does_not_consume_daily_order_limit(flow, monkeypatch):
+    monkeypatch.setitem(SETTINGS, "max_daily_orders", 1)
+    nav_gaps_for(monkeypatch, {WINNERS[1]: 0.006})
+    run = flow()
+    assert run.status == "ok", run.reason
+    assert {order["ticker"] for order in run.broker.orders.values()} == {WINNERS[0]}
+    assert "NAV_GAP_LIMIT" in gate_results(run)[WINNERS[1]]
+    assert run.query("SELECT count(*) FROM orders") == [(1,)]
+
+
+def test_nav_deferred_order_can_exceed_its_own_amount_limit_without_blocking_normal_buy(flow, monkeypatch):
+    first, second = WINNERS
+    monkeypatch.setitem(SETTINGS, "max_order_krw", 600_000)
+    nav_gaps_for(monkeypatch, {first: 0.006})
+    run = flow(weights={LOSER: 0, first: 0.6, second: 0.2})
+    assert run.status == "ok", run.reason
+    assert set(gate_results(run)[first]) == {"NAV_GAP_LIMIT", "ORDER_AMOUNT_LIMIT"}
+    assert {order["ticker"] for order in run.broker.orders.values()} == {second}
+    assert all(order["qty"] * run.broker._price(second) <= 600_000 for order in run.broker.orders.values())
+
+
+def test_other_order_gate_errors_still_prevent_execution(flow, monkeypatch):
+    original = KisDouble.quote
+
+    def quote(broker, ticker):
+        result = original(broker, ticker)
+        if ticker == WINNERS[0]:
+            result["nav_gap"] = 0.006
+        if ticker == WINNERS[1]:
+            result["halted"] = True
+        return result
+
+    monkeypatch.setattr(KisDouble, "quote", quote)
+    run = flow(held={LOSER: 1})
+    assert run.reason == "PLAN_GATE_BLOCKED" and not run.broker.orders
+    assert "TRADING_HALTED" in gate_results(run)[WINNERS[1]]
+
+
+def test_unknown_nav_still_blocks_execution(flow, monkeypatch):
+    nav_gaps_for(monkeypatch, {WINNERS[0]: None})
+    run = flow()
+    assert run.reason == "PLAN_GATE_BLOCKED" and not run.broker.orders
+    assert "NAV_GAP_UNKNOWN" in gate_results(run)[WINNERS[0]]
+
+
+def test_all_fresh_nav_deferrals_without_orders_are_skipped(flow, monkeypatch):
+    nav_gaps_for(monkeypatch, dict.fromkeys(WINNERS, 0.006), after=1)
+    run = flow()
+    assert (run.status, run.reason) == ("skipped", "PLAN_GATE_BLOCKED")
+    assert not run.broker.orders
+    assert all("NAV_GAP_LIMIT" in reasons for reasons in gate_results(run).values())
+
+
+def test_nav_gap_before_revise_cancels_remainder_and_continues(flow, monkeypatch):
+    # 계획·최초 주문까지는 정상 시세. 첫 주문의 정정 직전부터 괴리율을 초과한다.
+    nav_gaps_for(monkeypatch, {WINNERS[0]: 0.006}, after=2)
+    run = flow(fill=lambda n, qty: qty // 2 if n == 1 else qty)
+    assert run.status == "ok", run.reason
+    assert run.query("SELECT kind FROM orders ORDER BY id") == [("new",), ("cancel",), ("new",)]
+    assert {order["ticker"] for order in run.broker.orders.values()} == set(WINNERS)
+    assert run.broker.open_qty() == 0
+    assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
+
+
 def test_cancelled_buy_continues_to_next_symbol_before_deadline(flow):
     # 첫 종목은 체결되지 않지만 3분 뒤 취소가 확정된다.
     run = flow(execution={"on_unfilled": "cancel"}, fill=lambda n, qty: 0 if n == 1 else qty)
