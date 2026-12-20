@@ -1,12 +1,13 @@
 """알림을 실제 Slack에 보내지 않고 출력·마스킹·전송 분기를 검증한다."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
 import requests
 import yaml
 
-from khuda_quant.reporting.notifier import Notifier, main, redact
+from khuda_quant.reporting.notifier import LogAlerts, Notifier, main, redact
 
 
 def test_missing_webhook_falls_back_to_output():
@@ -108,3 +109,18 @@ def test_slack_check_missing_or_invalid_webhook_does_not_claim_success(env):
     assert main(["--check-slack"], environ=env, output=messages.append,
                 post=lambda *_a, **_kw: pytest.fail("웹훅 정보가 없으면 전송하지 않음")) == 1
     assert messages
+
+
+def test_run_report_and_log_are_sent_only_when_listed():
+    printed = []
+    assert not Notifier(environ={}, output=printed.append).send("run_report", "실행 요약")  # on에 적지 않으면 보내지 않는다
+    notifier = Notifier({"on": ["log"]}, environ={"KIS_APP_KEY": "live-key-value"}, output=printed.append)
+    logger, handler = logging.getLogger("test_log_alerts"), LogAlerts(notifier)
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        logger.info("경고가 아닌 로그는 보내지 않는다")
+        logger.warning("KIS 주문 거절: %s", "live-key-value 주문가능금액 초과")
+    finally:
+        logger.removeHandler(handler)
+    assert printed == ["[log] KIS 주문 거절: [REDACTED] 주문가능금액 초과"]
