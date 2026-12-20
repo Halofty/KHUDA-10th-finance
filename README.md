@@ -25,7 +25,7 @@
                          → 확정되면 config/settings.yaml의 strategy 항목을 고쳐 커밋
 
 [운용] systemd timer가 평일 15:00에 조건 검사, 그 주 첫 거래일에 모의 계좌 plan 실행
-  market_day (ExecCondition) : 거래일·시간 판단 + 휴장일 대조(chk_holiday), 건너뛰면 사유를 SQLite에 기록
+  market_day (ExecCondition) : 휴장일 파일로 거래일·시간 판단 + 실전에서 KIS 개장일 대조, 건너뛰면 사유를 SQLite에 기록
   jobs/rebalance.py    : 실행 잠금 → 미체결·이전 상태 정리 → 시세 갱신 → 확정 전략으로 목표 비중
                          → 잔고 조회 → 정수 주 주문 계획 → 사전 점검 → 매도 → 체결 확인
                          → 주문 가능 금액 재조회 → 매수 재계산 → 사전 점검 → 매수 → 체결 확인
@@ -45,7 +45,7 @@
 config/                 휴장일(krx_holidays.toml), 운용 설정·확정 전략(settings.yaml)
 deploy/systemd/         service, timer, 설치 스크립트
 docs/                   구현 계획(planning.md), 진행 기록(progress.md), 전체 흐름 점검·남은 일(flow-check.md), 전략 요구사항(strategy-requirements.md), 주문 장애 재현·실전 전환 점검표(order-checklist.md), architecture/(구조도·설계 문서)
-jobs/                   실행 진입점: fetch_prices·backtest(연구), rebalance·daily(운용)
+jobs/                   실행 진입점: fetch_prices·backtest(연구), rebalance·daily·resolve_reconciliation(운용)
 tests/                  pytest
 data/market/            Parquet 시세 raw/(원본)·std/(표준) (커밋 안 함)
 src/khuda_quant/
@@ -88,6 +88,7 @@ src/khuda_quant/
 | 백테스트 실행 [연구] | `jobs/backtest.py` |
 | 리밸런싱 실행 [운용] | `jobs/rebalance.py` |
 | 사후 대조·누락 감시·일일 보고 [운용] | `jobs/daily.py` |
+| 잔고 불일치 확인 및 해결 [운용] | `jobs/resolve_reconciliation.py` |
 | 운용 설정 (한도·비용·확정 전략·체결 정책·알림 대상) | `config/settings.yaml`, `.env.example` |
 
 ## 시작하기 (uv)
@@ -95,7 +96,7 @@ src/khuda_quant/
 ```bash
 uv sync                    # .venv 생성, 의존성 설치
 cp .env.example .env       # 키·계좌·Slack 주소 입력
-uv run python -m pytest    # 테스트
+uv run pytest              # 테스트 (python -m pytest도 지원)
 uv run python jobs/fetch_prices.py 005930 --start 2026-11-19 --end 2026-11-20  # 시세 수집
 uv run python jobs/backtest.py --settings tests/fixtures/momentum_mock.yaml  # 전략 검증 (예제 시세 + 시험용 설정)
 uv run python jobs/rebalance.py --mode plan --settings tests/fixtures/week2_operations.yaml --input tests/fixtures/week2_operations.json --db data/week2-demo.sqlite3  # 로컬 계획 검증
@@ -146,7 +147,21 @@ uv run python -m pytest -q
 - 이전 요청의 유일한 증권사 주문이 확인되면 체결을 복원하고 잔고가 일치할 때 실행을 이어 간다.
 - 시세 검증 문제는 전략·계획 계산 전에 DATA_INVALID로 중단한다. 설정 후보의 모든 목표 행(0 포함)과 목표 정수 수량 범위를 검사한다.
 - `strategy.candidates_file`을 지정하면 백테스트와 실제 모듈 연결에 같은 후보 스냅샷을 사용할 수 있다.
-- 일일 대조는 거래 실행의 주문 전 잔고와 체결을 기준으로 삼는다. 이후 plan의 조회 잔고는 기준을 바꾸지 않는다.
+- 일일 대조는 거래 실행의 주문 전 잔고와 체결을 기준으로 삼는다. 이후 plan의 조회 잔고는 기준을 바꾸지 않는다. 운영자가 잔고 불일치를 확인하고 해결하면 다음 새 주문까지 확인한 실제 잔고를 기준으로 사용한다.
+
+잔고 불일치로 실행이 차단됐으면 같은 계좌·DB의 미해결 대조 기록부터 조회한다.
+
+```bash
+uv run python -m jobs.resolve_reconciliation --env paper --db data/operations-paper.sqlite3
+```
+
+HTS에서 체결 내역과 미체결 주문의 정리 여부, 전체 보유 수량을 확인한 뒤 해당 ID와 해결 사유를 명시한다. 아래 값은 사용 형식 예시다. `--positions`에는 확인한 계좌의 전체 보유 수량을 입력한다(현금만 있으면 `{}`).
+
+```bash
+uv run --env-file .env python -m jobs.resolve_reconciliation --env paper --db data/operations-paper.sqlite3 --resolve 1 --note 'HTS 체결 및 잔고 확인' --positions '{"069500":10}'
+```
+
+입력한 수량이 KIS의 현재 잔고와 일치하고, DB에 미완료 주문이 없을 때 해결 기록을 저장한다. 실전 DB를 해결 처리할 때는 `--env live --confirm-live`를 사용한다. 자세한 절차는 `docs/flow-check.md`의 B18 항목을 참고한다.
 
 운영자가 Slack 수신을 확인할 때는 `.env`에 합의된 Webhook 주소를 넣고 다음 명령을 직접 실행한다.
 
@@ -155,7 +170,7 @@ uv run --env-file .env python -m khuda_quant.reporting.notifier --check-slack
 ```
 
 Linux 서버에서 `uv sync`, `.env`와 모의 운용 설정을 준비한 뒤 사용자 systemd에 예약 실행을 설치한다.
-기본 예약은 그 주 첫 거래일 15:00 모의 plan, 평일 15:16 미완료 주문 정리 및 15:40 일일 점검이다. ExecCondition은 plan과 일일 점검의 거래일 및 KIS 개장일을 대조하여 건너뜀을 DB에 기록한다.
+기본 예약은 그 주 첫 거래일 15:00 모의 plan, 평일 15:16 미완료 주문 정리 및 15:40 일일 점검이다. ExecCondition은 모의 환경의 거래일을 지원 범위의 휴장일 파일로 확인하고, 실전 환경에서는 KIS 개장일도 대조한다. 실행 조건을 충족하지 못한 사유는 DB에 기록한다.
 리밸런싱 service 실패 시 OnFailure가 주문 정리 service를 실행한다. 두 service의 환경·설정·DB는 동일해야 하며, 기본값을 변경할 때 함께 맞춘다. 오류·건너뜀 알림에는 DB에 남은 미확인 수량과 마지막 확인 주문번호가 포함된다. 종료되지 않은 이전 실행은 잠금을 얻은 다음 실행에서 failed로 기록하고 알린다.
 
 ```bash
@@ -170,5 +185,5 @@ journalctl --user -u rebalance-settle.service -n 30
 
 ## 아직 구현하지 않은 것
 
-단계별 구현 현황과 남은 일은 `docs/flow-check.md`에 정리한다. KIS 모의 계좌에서 전체 흐름·개장일 대조·재시작 장애를 재현하고,
+단계별 구현 현황과 남은 일은 `docs/flow-check.md`에 정리한다. KIS 모의 계좌에서 전체 흐름·예약 실행·재시작 장애를 재현하고, 실전에서 KIS 개장일 대조를 확인해야 한다.
 실제 알림 수신과 Linux 서버 설치·강제 종료 후 자동 정리·재부팅을 검증해야 한다. 확정 전략·운용 한도 및 실전 전환은 후속 작업이다.
