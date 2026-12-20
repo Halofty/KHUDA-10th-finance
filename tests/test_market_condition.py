@@ -39,7 +39,11 @@ def condition(tmp_path):
     return run, records, calls, alerts
 
 
-@pytest.mark.parametrize("session", [date(2026, 3, 3), date(2027, 2, 10)])
+@pytest.mark.parametrize("session", [
+    date(2026, 3, 3), date(2027, 2, 10), date(2027, 3, 2), date(2027, 5, 4),
+    date(2027, 7, 20), date(2027, 8, 17), date(2027, 10, 5), date(2027, 10, 12),
+    date(2027, 12, 28),
+])
 def test_first_session_after_holiday_and_daily_share_cache(condition, session):
     run, records, calls, _ = condition
     assert is_rebalance_day(session)
@@ -56,7 +60,13 @@ def test_first_session_after_holiday_and_daily_share_cache(condition, session):
     ("daily", "2027-01-01T15:40:00+09:00", 1, "NON_TRADING_DAY"),
     ("rebalance", "2027-02-08T15:00:00+09:00", 1, "NON_TRADING_DAY"),
     ("daily", "2027-02-09T15:40:00+09:00", 1, "NON_TRADING_DAY"),
-    ("daily", "2027-03-01T15:40:00+09:00", 255, "HOLIDAY_YEAR_UNSUPPORTED"),
+    ("daily", "2027-03-01T15:40:00+09:00", 1, "NON_TRADING_DAY"),
+    ("rebalance", "2027-05-03T15:00:00+09:00", 1, "NON_TRADING_DAY"),
+    ("rebalance", "2027-07-19T15:00:00+09:00", 1, "NON_TRADING_DAY"),
+    ("daily", "2027-09-15T15:40:00+09:00", 1, "NON_TRADING_DAY"),
+    ("daily", "2027-12-31T15:40:00+09:00", 1, "NON_TRADING_DAY"),
+    ("daily", "2028-01-03T15:40:00+09:00", 255, "HOLIDAY_YEAR_UNSUPPORTED"),
+    ("rebalance", "2028-01-03T15:00:00+09:00", 255, "HOLIDAY_YEAR_UNSUPPORTED"),
 ])
 @pytest.mark.parametrize("env", ["paper", "live"])
 def test_skips_are_saved_without_kis_call(condition, job, stamp, code, reason, env):
@@ -85,10 +95,11 @@ def test_unconfirmed_holiday_can_be_rechecked_without_leaking_error(condition):
 
 
 @pytest.mark.parametrize("env", [None, "paper"])
-def test_paper_reservations_use_calendar_without_kis(condition, tmp_path, env):
+@pytest.mark.parametrize("session", [date(2026, 10, 26), date(2027, 5, 4)])
+def test_paper_reservations_use_calendar_without_kis(condition, tmp_path, env, session):
     run, records, calls, alerts = condition
-    assert run("rebalance", "2026-10-26T15:00:00+09:00", answer=RuntimeError(), env=env) == 0
-    assert run("daily", "2026-10-26T15:40:00+09:00", answer=RuntimeError(), env=env) == 0
+    assert run("rebalance", f"{session}T15:00:00+09:00", answer=RuntimeError(), env=env) == 0
+    assert run("daily", f"{session}T15:40:00+09:00", answer=RuntimeError(), env=env) == 0
     assert not records() and not calls and not alerts
     with closing(db.connect(tmp_path / "operations-paper.sqlite3")) as connection:
         assert connection.execute("SELECT count(*) FROM market_day_checks").fetchone()[0] == 0
