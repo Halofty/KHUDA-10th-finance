@@ -55,6 +55,7 @@ def test_connect_creates_operational_tables(tmp_path):
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert tables == {
             "runs", "targets", "order_plans", "orders", "fills", "snapshots", "reconciliations", "market_day_checks",
+            "reconciliation_resolutions",
         }
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 
@@ -82,6 +83,28 @@ def test_exception_or_interrupt_rolls_back_entire_transaction(connection, error)
     assert connection.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
     assert connection.execute("SELECT count(*) FROM order_plans").fetchone()[0] == 0
     assert not connection.in_transaction
+
+
+def test_interrupt_after_begin_does_not_leave_open_transaction():
+    # BEGIN은 SQLite에서 실행됐지만 Python에 제어가 돌아오는 순간 중단된 상황을 재현한다.
+    class InterruptedBegin(sqlite3.Connection):
+        interrupted = False
+
+        def execute(self, sql, parameters=()):
+            result = super().execute(sql, parameters)
+            if sql == "BEGIN" and not self.interrupted:
+                self.interrupted = True
+                raise KeyboardInterrupt
+            return result
+
+    with closing(sqlite3.connect(":memory:", isolation_level=None, factory=InterruptedBegin)) as connection:
+        with pytest.raises(KeyboardInterrupt):
+            with transaction(connection):
+                pytest.fail("BEGIN 직후 중단되면 with 블록에 진입하면 안 됩니다")
+        assert not connection.in_transaction
+        with transaction(connection):
+            connection.execute("CREATE TABLE recovered (id INTEGER)")
+        assert not connection.in_transaction
 
 
 def test_constraint_failure_rolls_back_earlier_writes(connection):
