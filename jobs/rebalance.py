@@ -23,7 +23,7 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import ROUND_CEILING, ROUND_FLOOR
 import json
 import logging
 import os
@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
+from khuda_quant.execution.order_planner import target_shares
 from khuda_quant.execution.risk_gate import check_order, estimated_amount, integer, money, valid_ticker
 from khuda_quant.market_day import is_trading_day, parse_order_window
 from khuda_quant.reporting.notifier import Notifier, format_order_number
@@ -233,10 +234,7 @@ class _Run:
                 return []  # 시세 오류는 check_order가 기록한다.
             ticker = plan["ticker"]
             equity = account["cash_available"] + sum(account["market_values"].values())
-            exact = equity * money(target_weights.get(ticker, 0)) / price
-            nearest = exact.to_integral_value()
-            if abs(exact - nearest) <= Decimal("1e-12"):
-                exact = nearest
+            exact = target_shares(equity, money(target_weights.get(ticker, 0)), price)
             held = account["positions"].get(ticker, 0)
         except ValueError:
             return []

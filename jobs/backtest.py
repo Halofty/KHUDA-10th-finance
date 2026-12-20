@@ -133,7 +133,10 @@ def main(argv=None):
             rows = load_strategy(name)(prices, sessions, candidates=candidates, **params)
         except (TypeError, ValueError) as error:
             parser.error(str(error))
-    targets = check_targets(rows)
+    try:
+        targets = check_targets(rows)
+    except ValueError as error:
+        parser.error(str(error))
     version = strategy.get("version")
     if version is not None and not targets.strategy_version.eq(version).all():
         parser.error(f"설정의 strategy.version({version})과 생성된 전략 버전이 다릅니다")
@@ -158,6 +161,13 @@ def main(argv=None):
     targets.to_csv(args.output / "targets.csv", index=False)
     daily.to_csv(args.output / "daily.csv", float_format="%.8f")
     summarize(daily, prices.loc[sessions], args.capital).to_csv(args.output / "metrics.csv")
+    # 출력 폴더를 재사용해도 이전 실행의 선택 결과가 남지 않게 한다.
+    previous = args.output / "exposure.csv"
+    if not exposure and previous.is_file():
+        with previous.open(encoding="utf-8-sig") as stream:
+            generated = stream.readline().strip() == "execution_date,target_megacap_weight"
+        if generated:
+            previous.unlink()
     print(f"{len(daily)} sessions, {targets.execution_date.nunique()} rebalances")
     print(f"final equity {daily.equity.iloc[-1]:,.4f} KRW, return {daily.equity.iloc[-1] / args.capital - 1:.4%}, fees {daily.fee.sum():,.4f} KRW")
     print(args.output.resolve())
