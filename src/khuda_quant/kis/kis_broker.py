@@ -28,7 +28,7 @@
 import sys
 import time
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -36,7 +36,9 @@ import pandas as pd
 from khuda_quant.kis import client
 
 HALTED_STATUS = "58"  # 주식 현재가 iscd_stat_cls_code 58: 거래정지 (KIS 문서 기준). 정상 종목은 55·57로 온다 (12/19 모의에서 확인)
-ORD_DVSN = {"best_limit": "03", "market": "01"}
+# 11: IOC지정가 = 단가를 정해 내고, 바로 체결되지 않은 잔량은 거래소가 취소한다 (정정·취소 요청이 필요 없음)
+# ponytail: 코드 11과 모의 계좌 지원 여부는 KIS에서 아직 확인하지 못했다 (python-kis는 11, 실전 전용으로 표기). 12/21 장중 확인
+ORD_DVSN = {"best_limit": "03", "market": "01", "ioc_limit": "11"}
 SIDE_CODE = {"sell": "01", "buy": "02"}  # 체결 조회의 매도매수구분
 SIDE_NAME = {code: side for side, code in SIDE_CODE.items()}
 
@@ -75,6 +77,17 @@ def parse_quote(ticker: str, etf: pd.DataFrame, stock: pd.DataFrame, day: str) -
         "lower_limit": _num(e["stck_llam"]), "upper_limit": _num(e["stck_mxpr"]),
         "halted": halted if halted or (stop == "N" and status.isdigit()) else None,
     }
+
+
+def ioc_limit_price(side: str, quote: dict, band) -> int:
+    # IOC지정가의 주문 단가: 현재가에서 band만큼 불리한 쪽(매수는 위, 매도는 아래)까지만 체결을 허용한다
+    # - 호가 단위에 맞춘다 (ETF: 2,000원 미만 1원, 이상 5원). 매수는 내림, 매도는 올림이라 band를 넘지 않는다
+    # - 상·하한가 밖의 단가는 KIS가 거절하므로 그 안으로 넣는다
+    band = Decimal(str(band))
+    raw = Decimal(str(quote["price"])) * (1 + band if side == "buy" else 1 - band)
+    tick = 5 if raw >= 2000 else 1
+    price = int((raw / tick).to_integral_value(ROUND_FLOOR if side == "buy" else ROUND_CEILING) * tick)
+    return max(int(quote["lower_limit"]), min(int(quote["upper_limit"]), price))
 
 
 def parse_positions(holdings: pd.DataFrame) -> dict[str, int]:
@@ -210,12 +223,15 @@ class KisBroker:
         etf = client.call(self._etf_inquire_price, fid_cond_mrkt_div_code="J", fid_input_iscd=ticker)  # J: KRX
         return parse_quote(ticker, etf, stock, datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat())
 
-    def place(self, ticker: str, side: str, qty: int, order_type: str = "best_limit") -> dict:
+    def place(self, ticker: str, side: str, qty: int, order_type: str = "best_limit", price: int = 0) -> dict:
         if qty <= 0:
             raise ValueError(f"주문 수량은 1 이상: {qty}")
+        # 단가는 ioc_limit에만 넣는다. 최유리지정가·시장가는 KIS가 정하므로 0
+        if (order_type == "ioc_limit") != (price > 0) or price != int(price):
+            raise ValueError(f"주문 단가는 ioc_limit일 때만 양의 정수: {order_type} {price}")
         output = client.call(
             self._order_cash, **self._account(), ord_dv=side, pdno=ticker,
-            ord_dvsn=ORD_DVSN[order_type], ord_qty=str(qty), ord_unpr="0", excg_id_dvsn_cd="KRX",
+            ord_dvsn=ORD_DVSN[order_type], ord_qty=str(qty), ord_unpr=str(int(price)), excg_id_dvsn_cd="KRX",
             sll_type="01" if side == "sell" else "",  # 01: 일반매도
         )
         return parse_order(output)
@@ -254,9 +270,10 @@ class KisBroker:
 
 def demo_round_trip(broker: KisBroker, ticker: str, order_type: str) -> None:
     # 1주 매수 → 체결 조회 → 잔량 정정 → 정정 주문 조회 → 잔량 취소 → 잔고. 응답 필드 확인용이라 원본도 출력
-    print("시세:", broker.quote(ticker))
+    print("시세:", quote := broker.quote(ticker))
     print("주문 전 보유:", broker.positions())
-    order = broker.place(ticker, "buy", 1, order_type)
+    price = ioc_limit_price("buy", quote, "0.01") if order_type == "ioc_limit" else 0  # IOC는 잔량이 바로 취소되어 아래 정정·취소를 건너뛴다
+    order = broker.place(ticker, "buy", 1, order_type, price)
     print("주문:", order)
     time.sleep(3)
     print("체결 조회:", status := broker.fills(order["order_no"]))
