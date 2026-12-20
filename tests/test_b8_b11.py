@@ -175,6 +175,21 @@ def test_systemd_settle_units_share_rebalance_config_and_schedule():
     assert timer["Unit"] == "rebalance-settle.service"
 
 
+def test_systemd_collects_kpi_before_close_and_reports_after_daily():
+    units = ROOT / "deploy" / "systemd"
+    capture = ConfigParser(interpolation=None)
+    capture.read(units / "kpi-pre-close.service", encoding="utf-8")
+    assert "rebalance-settle.service" in capture["Unit"]["After"].split()
+    assert "--trigger scheduled --capture pre-close" in capture["Service"]["ExecStart"]
+    timer = ConfigParser(interpolation=None)
+    timer.read(units / "kpi-pre-close.timer", encoding="utf-8")
+    assert timer["Timer"]["OnCalendar"] == "Mon..Fri *-*-* 15:18:30 Asia/Seoul"
+    assert timer["Timer"]["Persistent"] == "false"
+    daily = ConfigParser(interpolation=None)
+    daily.read(units / "daily.service", encoding="utf-8")
+    assert "--trigger scheduled --kpi-report" in daily["Service"]["ExecStart"]
+
+
 def test_install_updates_previous_default_and_preserves_custom_units(tmp_path):
     installer = (ROOT / "deploy/systemd/install.sh").read_text(encoding="utf-8")
     renderer = installer.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
@@ -192,12 +207,16 @@ ExecCondition="@PROJECT@/.venv/bin/python" -m khuda_quant.market_day rebalance -
 ExecStart="@PROJECT@/.venv/bin/python" -m jobs.rebalance --env paper --mode plan
 """
     (target / "rebalance.service").write_text(previous.replace("@PROJECT@", ROOT.as_posix()), encoding="utf-8")
+    daily = (ROOT / "deploy/systemd/daily.service").read_text(encoding="utf-8").replace("@PROJECT@", ROOT.as_posix())
+    (target / "daily.service").write_text(daily.replace(" --trigger scheduled --kpi-report", ""), encoding="utf-8")
     command = [sys.executable, "-X", "utf8", "-", ROOT.as_posix(), str(target)]
     # 실제 서버의 unit 설치 및 활성화 대신 렌더러만 실행한다.
     # Windows 경로는 설치 스크립트의 Linux 경로와 같은 슬래시 표현을 사용한다.
     expected = (ROOT / "deploy/systemd/rebalance.service").read_text(encoding="utf-8")
     subprocess.run(command, input=renderer, encoding="utf-8", check=True, capture_output=True)
     assert (target / "rebalance-settle.timer").exists()
+    assert (target / "kpi-pre-close.timer").exists()
+    assert (target / "daily.service").read_text(encoding="utf-8") == daily
     assert (target / "rebalance.service").read_text(encoding="utf-8") == expected.replace("@PROJECT@", ROOT.as_posix())
     customized = target / "rebalance.service"
     customized.write_text("custom unit\n", encoding="utf-8")

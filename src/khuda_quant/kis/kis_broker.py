@@ -148,7 +148,15 @@ def _num(value) -> int:
     return int(float(value or 0))  # KIS는 숫자를 "1234" 또는 "1234.00" 문자열로 준다
 
 
-def parse_orders(rows: pd.DataFrame) -> list[dict]:
+def _optional_int(value) -> int | None:
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return int(number) if number.is_finite() and number == number.to_integral_value() else None
+
+
+def parse_orders(rows: pd.DataFrame, *, preserve_missing=False) -> list[dict]:
     # 일별 주문체결 output1 → 주문별 상태. 정정·취소 주문은 원주문과 별도 행으로 나온다(orig_order_no가 채워짐)
     # 신규 주문의 원주문번호는 빈 값이 아니라 "0000000000"으로 온다 (12/19 모의에서 확인) → ""로 맞춘다
     if rows.empty:
@@ -159,10 +167,14 @@ def parse_orders(rows: pd.DataFrame) -> list[dict]:
             "order_no": r["odno"], "org_no": r["ord_gno_brno"],
             "orig_order_no": r["orgn_odno"] if r["orgn_odno"].strip("0") else "",
             "ticker": r["pdno"], "side": SIDE_NAME[r["sll_buy_dvsn_cd"]],
-            "qty": _num(r["ord_qty"]), "filled_qty": _num(r["tot_ccld_qty"]), "filled_amt": _num(r["tot_ccld_amt"]),
-            "remaining_qty": _num(r["rmn_qty"]), "cancelled_qty": _num(r["cncl_cfrm_qty"]),
-            "rejected_qty": _num(r.get("rjct_qty")) if pd.notna(r.get("rjct_qty")) else 0,
         }
+        for key, field in (("qty", "ord_qty"), ("filled_qty", "tot_ccld_qty"), ("filled_amt", "tot_ccld_amt"),
+                           ("remaining_qty", "rmn_qty"), ("cancelled_qty", "cncl_cfrm_qty")):
+            order[key] = _optional_int(r.get(field)) if preserve_missing else _num(r[field])
+        rejected = r.get("rjct_qty")
+        order["rejected_qty"] = _optional_int(rejected) if preserve_missing else _num(rejected) if pd.notna(rejected) else 0
+        if preserve_missing:
+            order["order_price"] = _optional_int(r.get("ord_unpr"))
         # 복원할 때만 필요한 식별 필드다. 증권사 응답에 명시된 값만 보존한다.
         for field, key in (("ord_dt", "order_date"), ("ord_tmd", "order_time")):
             if field in r and pd.notna(r[field]):
@@ -172,6 +184,14 @@ def parse_orders(rows: pd.DataFrame) -> list[dict]:
             order["order_kind"] = kind
         orders.append(order)
     return orders
+
+
+def _fetch_order_book(ticker):
+    import kis_auth as ka  # KisBroker가 초기화한 vendor 연결과 호출 제한을 사용한다.
+
+    response = ka._url_fetch("/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn",
+                             "FHKST01010200", "", {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": ticker})
+    return response.getBody().output1 if response.isOK() else {}
 
 
 class KisBroker:
@@ -198,19 +218,34 @@ class KisBroker:
     def _account(self) -> dict:
         return {"env_dv": self.env, "cano": self.trenv.my_acct, "acnt_prdt_cd": self.trenv.my_prod}
 
-    def _balance(self) -> pd.DataFrame:
-        holdings, _ = client.call(
+    def _balance_response(self) -> tuple[pd.DataFrame, pd.DataFrame]:
+        return client.call(
             self._inquire_balance, **self._account(),
             afhr_flpr_yn="N", inqr_dvsn="02", unpr_dvsn="01",  # 02: 종목별
             fund_sttl_icld_yn="N", fncg_amt_auto_rdpt_yn="N", prcs_dvsn="00",  # 00: 전일매매 포함
         )
-        return holdings
+
+    def _balance(self) -> pd.DataFrame:
+        return self._balance_response()[0]
 
     def positions(self) -> dict[str, int]:
         return parse_positions(self._balance())
 
     def holdings(self) -> dict[str, dict]:
         return parse_holdings(self._balance())
+
+    @staticmethod
+    def _cash_observation(totals):
+        summary = totals.iloc[0] if not totals.empty else {}
+        return {field: _optional_int(summary.get(field)) for field in ("dnca_tot_amt", "prvs_rcdl_excc_amt")}
+
+    def holdings_observation(self):
+        holdings, totals = self._balance_response()
+        return parse_holdings(holdings), self._cash_observation(totals)
+
+    def position_observation(self) -> dict:
+        holdings, totals = self._balance_response()
+        return {"positions": parse_positions(holdings), "cash": self._cash_observation(totals)}
 
     def cash_available(self, ticker: str) -> int:
         # vendor 설명: 가능 금액·수량은 시장가(01)로 조회해야 증거금율이 반영, 시장가는 단가 "0"
@@ -223,7 +258,16 @@ class KisBroker:
     def quote(self, ticker: str) -> dict:
         stock = client.call(self._inquire_price, env_dv=self.env, fid_cond_mrkt_div_code="J", fid_input_iscd=ticker)
         etf = client.call(self._etf_inquire_price, fid_cond_mrkt_div_code="J", fid_input_iscd=ticker)  # J: KRX
-        return parse_quote(ticker, etf, stock, datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat())
+        received = datetime.now(ZoneInfo("Asia/Seoul"))
+        return {**parse_quote(ticker, etf, stock, received.date().isoformat()), "quote_received_at": received.isoformat()}
+
+    def order_book(self, ticker: str) -> dict:
+        book = client.call(_fetch_order_book, ticker=ticker)
+        received = datetime.now(ZoneInfo("Asia/Seoul"))
+        hour = str(book.get("aspr_acpt_hour", ""))
+        return {"bid": _optional_int(book.get("bidp1")), "ask": _optional_int(book.get("askp1")),
+                "exchange_time": hour if len(hour) == 6 and hour.isdecimal() else None,
+                "received_at": received.isoformat()}
 
     def place(self, ticker: str, side: str, qty: int, order_type: str = "best_limit", price: int = 0) -> dict:
         if qty <= 0:
@@ -240,14 +284,14 @@ class KisBroker:
         )
         return parse_order(output)
 
-    def _orders(self, day: date | str | None = None, **narrow) -> list[dict]:
+    def _orders(self, day: date | str | None = None, *, preserve_missing=False, **narrow) -> list[dict]:
         query_day = day.strftime("%Y%m%d") if isinstance(day, date) else day or today()
         rows, _ = client.call(
             self._inquire_daily_ccld, **self._account(), pd_dv="inner",
             inqr_strt_dt=query_day, inqr_end_dt=query_day,
             ccld_dvsn="00", inqr_dvsn="00", inqr_dvsn_3="00", **narrow,  # 전체·역순·전체
         )
-        return parse_orders(rows)
+        return parse_orders(rows, preserve_missing=preserve_missing)
 
     def fills(self, order_no: str, *, day: date | str | None = None) -> dict | None:
         found = [o for o in self._orders(day, sll_buy_dvsn_cd="00", odno=order_no) if o["order_no"] == order_no]
@@ -255,6 +299,10 @@ class KisBroker:
 
     def find_orders(self, ticker: str, side: str, day: date | str | None = None) -> list[dict]:
         return self._orders(day, sll_buy_dvsn_cd=SIDE_CODE[side], pdno=ticker)
+
+    def order_observation(self, day: date) -> list[dict]:
+        rows = self._orders(day, preserve_missing=True, sll_buy_dvsn_cd="00")
+        return [{key: value for key, value in row.items() if key != "org_no"} for row in rows]
 
     def _revise_or_cancel(self, order_no: str, org_no: str, code: str, ord_dvsn: str) -> dict:
         output = client.call(

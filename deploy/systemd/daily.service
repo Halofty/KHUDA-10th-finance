@@ -6,4 +6,4 @@ Type=oneshot
 WorkingDirectory=@PROJECT@
 EnvironmentFile=-@PROJECT@/.env
 ExecCondition="@PROJECT@/.venv/bin/python" -m khuda_quant.market_day daily --env paper
-ExecStart="@PROJECT@/.venv/bin/python" -m jobs.daily --env paper
+ExecStart="@PROJECT@/.venv/bin/python" -m jobs.daily --env paper --trigger scheduled --kpi-report

@@ -354,3 +354,61 @@ python jobs/rebalance.py --env paper --mode settle    # 실전은 --env live --c
 5. 다음 plan 또는 trade 실행에서 B18 차단이 해소됐는지 확인한다. 같은 날의 중복 주문 제한(B19)을 적용하고, 새 주문이 생기기 전까지 일일 대조에서는 확인한 실제 잔고를 기준으로 사용한다.
 
 명령은 리밸런싱·주문 정리·일일 점검과 실행 잠금을 공유한다. 미완료 주문이 남거나 입력 수량이 KIS 조회와 다르면 해결 처리를 거부한다. 실전 DB를 해결할 때는 `--env live --confirm-live`를 사용한다.
+
+### 8-6. KPI 원자료 수집
+
+- `kpi_run_contexts`로 거래일·환경·실행 모드·한도를 확인한다. `targets`와 `kpi_observations`의 `initial_account`에는 최초 목표 비중과 수량 계산에 사용한 잔고·가격이 있고, `kpi_initial_plans`에는 첫 주문 계획의 수량과 기준가가 있다. 매도 뒤 `order_plans`를 갱신해도 최초 기록은 보존된다.
+- `kpi_order_checks`에는 점검 시각·사유·시세·가용 수량·금액이 있다. `kpi_order_dispatches`는 외부 주문 호출 직전 시각과 요청 수량, 최초 주문 호가 및 재주문 근거를 `orders.id`에 연결한다. 접수 및 실제 잔량은 KIS 조회와 대조한다. iNAV 한도는 `0.005`(±0.5%)다. ETF 현재가 응답의 조회 수신 시각을 보관하며 원천 가격·iNAV 갱신 시각은 미확인으로 남긴다. [KIS ETF 현재가 응답 필드](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/etfetn/inquire_price/chk_inquire_price.py#L19)
+- 15:20 전 주문·잔고·평가 시세 수집은 다음 조회 전용 명령으로 실행한다. 일일 점검도 주문·잔고·대조 결과를 별도 시각으로 저장한다. `kpi_observations`에서 성공한 빈 결과는 `[]`, 조회 실패는 `error_code`로 확인한다. `observed_at`으로 실제 조회 완료 시각을 확인한다.
+
+  ```bash
+  uv run --env-file .env python -m jobs.daily --env paper --capture pre-close
+  ```
+
+- 예정 회차, STOP 생성·해제, 운영 개입, 장애 시험, Slack 채널 수신 및 순입고는 `jobs.kpi_events`에 기록한다. 같은 장애의 `incident`와 `slack_received`에는 같은 식별자를 쓰며, 시험에서 발생한 사건은 `--trial`을 붙인다. 모의·실전 원자료는 운용에 사용하는 각 DB에 기록한다.
+
+  ```bash
+  uv run python -m jobs.kpi_events scheduled week-1 --at 2026-12-21T15:00:00+09:00
+  uv run python -m jobs.kpi_events --help
+  ```
+
+- 실제 모의 계좌에서 최초 주문 호가와 정리 후 조회를 확인한다. 보유 비중 계산에 사용할 현금 기준과 시세 원천 갱신 시각의 확보 여부를 확정한다.
+
+### 8-7. KPI 모의 시나리오 판정
+
+| 시나리오 | 기대 판정 |
+| --- | --- |
+| 10주 목표에 10주·9주·6주·0주 체결 확정 | 완료율 100%·90%·60%·0%. 0주 체결의 슬리피지는 해당 없음 |
+| 취소 확정 잔량 재주문 또는 명시적 거절 후 재실행 | 중복 0건. 같은 요청을 다시 전송하면 1건, 재주문 근거가 누락되면 측정 불가 |
+| KIS가 주문을 접수한 뒤 응답 유실 | 복원 전 잠정. 복원 뒤 기존 주문의 체결을 사용하고 신규 전송이 없음을 확인 |
+| 슬리피지 10bp·11bp | 10bp 통과, 11bp 미달. 최초 호가 중간가와 체결 수량으로 가중. 일부 호가 누락 시 전체 판정은 측정 불가 |
+| STOP 생성·해제 시각의 주문 | 생성 시각부터 위반, 해제 시각부터 허용. 취소 요청은 집계 대상에서 제외 |
+| 예정 거래 없음 또는 필수 자료 누락 | 예정 거래 없음은 해당 없음. 집계에 필요한 자료 누락은 측정 불가 |
+| 무인 운용 성공·실패·성공 | 성공 2회, 최장 연속 1회. 수동 개입 또는 미해결 오류가 있으면 해당 회차 실패 |
+
+`tests/test_kpi_report.py`는 KIS 대역과 임시 SQLite를 사용한다. 실운용 집계에서는 예정표와 단계별 종료 근거를 연결하고, 자동 실행 여부를 확인할 수 없는 회차는 측정 불가로 판정한다.
+
+### 8-8. KPI 일별·기간별 집계
+
+`jobs.kpi_report`는 운용 SQLite에서 15개 지표를 계산한다. `--json`에는 분자·분모, 날짜별 판정과 조회·전송 근거 ID가 포함된다. `--save`는 같은 환경·기간의 결과가 바뀔 때 새 버전을 추가한다.
+
+```bash
+uv run python -m jobs.kpi_report --env paper --date 2026-12-21 --save
+uv run python -m jobs.kpi_report --env paper --from 2026-12-21 --to 2027-01-08 --json --save
+```
+
+- `config/kpi.yaml`의 iNAV 기준은 ±0.5%다. 신호 마감, 시세 유효시간, Slack 수신 기한, 비중 평가용 현금 필드는 팀이 확정한 값을 입력한다. 원천 시각과 승인 예산·미확정 예약 원금 등의 근거가 누락된 경우 해당 판정은 측정 불가로 남긴다.
+- 03은 15:20 전과 일일 점검 조회를 각각 표시한다. 08·09의 분모는 최초 계획가로 유지하며, 기간 비율은 분자·분모 각각을 합산한다. 13은 필수 시나리오를 고유 ID로 집계하고, 14는 운영 사건과 시험 사건을 따로 표시한다.
+- 15는 기록된 예정표를 기준으로 판정한다. 실행 도구의 `--trigger scheduled`와 `--trigger manual`은 출처 근거로 저장된다.
+
+### 8-9. KPI 예약 실행과 Slack 보고
+
+- `kpi-pre-close.timer`는 평일 15:18:30에 조회 전용 작업을 시작한다. 15:20 전 완료된 조회만 장중 판정에 사용한다. `daily.timer`는 15:40 일일 점검을 시작하고, 점검의 종료 상태를 SQLite에 기록한 뒤 KPI를 집계한다. 실패로 끝난 점검도 확보한 원자료로 집계한다.
+- 기존 `notify.on` 목록에 `kpi_report`를 추가하고, `notify.channel: slack`과 `.env`의 `SLACK_WEBHOOK_URL`을 설정한다. 당일 핵심 KPI와 누적 결과를 보낸다. 누적 시작일은 `config/kpi.yaml`의 `report_from`으로 지정하거나 모의·실전 환경별 최초 예정 회차를 사용한다.
+- Slack 전송에 실패해도 저장한 보고서와 일일 점검 상태를 보존한다. 전송 결과는 `journalctl --user -u daily.service`에서 확인한다. 특정 날짜의 보고를 다시 보내려면 해당 날짜를 지정한다.
+
+  ```bash
+  uv run --env-file .env python -m jobs.kpi_report --env paper --date 2026-12-21 --save --slack
+  ```
+
+- 운영 서버에서 `bash deploy/systemd/install.sh`로 기본 unit을 갱신한다. 계좌 환경이나 DB 경로를 별도로 지정했다면 리밸런싱·정리·KPI 조회·일일 점검의 인자를 함께 맞춘다. 다음 거래일에 `kpi-pre-close.service`의 조회 시각, `daily.service` 종료 상태 및 Slack의 KPI 메시지 도착을 확인한다.

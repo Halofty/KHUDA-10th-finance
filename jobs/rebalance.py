@@ -41,7 +41,7 @@ from khuda_quant.execution.risk_gate import check_order, estimated_amount, integ
 from khuda_quant.market_day import is_trading_day, parse_order_window
 from khuda_quant.reporting.notifier import LogAlerts, Notifier, format_order_number
 from khuda_quant.reporting.run_report import run_report
-from khuda_quant.store import db
+from khuda_quant.store import db, kpi
 from khuda_quant.store.locking import execution_lock
 
 
@@ -181,8 +181,11 @@ def _account(raw):
             or any(not integer(qty) or qty > positions.get(ticker, 0) for ticker, qty in sellable.items())
             or any(ticker not in values or money(values[ticker]) < 0 for ticker in positions)):
         raise ValueError("잘못된 잔고 정보")
+    cash_fields = raw.get("cash", {})
     return {"positions": dict(positions), "sellable": dict(sellable), "cash_available": cash,
-            "market_values": {ticker: money(values[ticker]) for ticker in positions}}
+            "market_values": {ticker: money(values[ticker]) for ticker in positions},
+            "cash": {field: kpi.number(cash_fields.get(field)) for field in ("dnca_tot_amt", "prvs_rcdl_excc_amt")}
+            if isinstance(cash_fields, Mapping) else {}}
 
 
 def _check_window(settings, now, execution_date):
@@ -223,6 +226,7 @@ class _Run:
         self.previous_tickers = set()
         self.rejected_reorders = {}
         self.resuming_failed_orders = False
+        self.order_checks = {}
 
     def now(self):
         return _local_now(self.clock)
@@ -284,6 +288,9 @@ class _Run:
         blocked = False
         for plan in sorted(plans, key=lambda p: p["side"] != "sell"):
             ticker = plan["ticker"]
+            quote = None
+            available = cash
+            stop_present = None
             resume = self.can_resume_rejected(plan) and ticker not in duplicates
             previous_order = (self.resuming_failed_orders and ticker in self.previous_tickers
                               and not resume and ticker not in duplicates and plan["quantity"] > 0)
@@ -300,6 +307,7 @@ class _Run:
                     seen_tickers=seen - {ticker} if resume else seen,
                     cash_available=cash, sellable_quantity=account["sellable"].get(ticker),
                 )
+                stop_present = "STOP_FILE" in reasons
                 if plan["side"] == "buy" and ticker not in buy_targets:
                     reasons.append("NO_BUY_TARGET")
                 if not fresh:
@@ -315,6 +323,13 @@ class _Run:
                         cash -= estimated_amount(plan, quote)
             with db.transaction(self.connection):
                 db.set_gate_result(self.connection, plan["plan_id"], reasons, no_order=plan["quantity"] == 0)
+                check_id = kpi.record_order_check(
+                    self.connection, plan, self.now(), "new" if fresh else "plan", reasons, quote,
+                    cash=available, sellable=account["sellable"].get(ticker), filled=0, stop_present=stop_present,
+                    rejected_order_id=self.rejected_reorders[ticker]["order_id"] if resume else None,
+                )
+            if fresh:
+                self.order_checks[plan["plan_id"]] = check_id
             # iNAV 초과로 보내지 않을 주문의 금액·가용 현금·수량·주문 건수 한도는 사용하지 않는다.
             # 데이터·시세·STOP·잘못된 계획 등 다른 점검 오류는 기존 실행 차단 조건을 적용한다.
             if previous_order or ("NAV_GAP_LIMIT" in reasons and set(reasons) <= {
@@ -382,7 +397,14 @@ class _Run:
             reasons = [r for r in reasons if r not in ("CASH_UNKNOWN", "SELLABLE_UNKNOWN")]
         if reasons:
             self.notifier.send("skip", f'{plan["ticker"]} 정정 차단 {", ".join(reasons)}')
-        return not reasons and self.retry_ready()
+        check_id = kpi.record_order_check(
+            self.connection, retry_plan, self.now(), "revise", reasons, quote,
+            cash=account["cash_available"] if account is not None else None,
+            sellable=account["sellable"].get(plan["ticker"]) if account is not None else None,
+            filled=db.filled_quantity_for_plan(self.connection, plan["plan_id"]), approved=plan["quantity"],
+            stop_present="STOP_FILE" in reasons,
+        )
+        return check_id if not reasons and self.retry_ready() else False
 
     def retry_order_reasons(self, plan, quote, account):
         count, seen = db.daily_order_usage(self.connection, self.day, same_plan_id=plan["plan_id"])
@@ -417,6 +439,14 @@ class _Run:
         # 실제 요청 바로 전에 시간·잔고·현재가·누적 주문 건수·STOP을 다시 확인한다.
         _check_window(self.settings, self.now(), self.day)
         account = self.account(ticker=plan["ticker"] if plan["side"] == "buy" else None)
+        prior = self.rejected_reorders.get(plan["ticker"]) if self.can_resume_rejected(plan) else None
+        book = None
+        order_book = getattr(self.services, "order_book", None)
+        if prior is None and callable(order_book):
+            try:
+                book = order_book(plan["ticker"])
+            except Exception as error:
+                book = {"error_code": type(error).__name__}
         if self.gate([plan], account, fresh=True):
             raise StopRun("ORDER_GATE_BLOCKED", "failed")
         if plan["ticker"] in self.deferred_tickers:
@@ -426,7 +456,8 @@ class _Run:
             with db.transaction(self.connection):
                 db.set_gate_result(self.connection, plan["plan_id"], ["STOP_FILE"])
             raise StopRun("STOP_FILE", "failed")
-        return self.send_order(plan)
+        return self.send_order(plan, check_id=self.order_checks[plan["plan_id"]], book=book,
+                               prior_order_id=None if prior is None else prior["order_id"])
 
     def submit_phase(self, plans):
         """매도와 매수 각 단계에서 최초 IOC 주문을 모두 처리한 뒤 잔량을 순차적으로 재주문한다."""
@@ -485,14 +516,20 @@ class _Run:
                 reasons.extend(self.target_quantity_reasons(
                     retry, account, {row["ticker"]: row["target_weight"] for row in self.targets}, quote,
                 ))
+        check_id = kpi.record_order_check(
+            self.connection, retry, self.now(), "reorder", reasons, quote,
+            cash=account["cash_available"], sellable=account["sellable"].get(plan["ticker"]),
+            filled=plan["quantity"] - remaining, approved=plan["quantity"], stop_present="STOP_FILE" in reasons,
+            cancelled_quantity=report["ioc_cancelled_qty"],
+        )
         if reasons:
             self.notifier.send("skip", f'{plan["ticker"]} IOC 재주문 차단 {", ".join(reasons)}')
             return
         if not self.may_reorder_ioc(plan["ticker"]):
             return
-        return self.send_order(plan, quantity=remaining)
+        return self.send_order(plan, check_id=check_id, quantity=remaining)
 
-    def send_order(self, plan, *, quantity=None):
+    def send_order(self, plan, *, check_id, quantity=None, book=None, prior_order_id=None):
         request = plan if quantity is None else {**plan, "quantity": quantity}
         # API 호출을 트랜잭션에 넣지 않는다. 응답이 없어도 requested 기록이 먼저 살아 있어야 한다.
         with db.transaction(self.connection):
@@ -501,13 +538,21 @@ class _Run:
             if quantity is None:
                 order_id = db.record_order_request(self.connection, plan["plan_id"], self.now())
             else:
+                prior_order_id = db.orders_for_plan(self.connection, plan["plan_id"])[-1]["id"]
                 order_id = db.record_ioc_reorder_request(self.connection, plan["plan_id"], self.now(), quantity)
         self.rejected_reorders.pop(plan["ticker"], None)  # 거절 후 재실행 허용은 이번 계획의 최초 신규 주문에만 사용한다.
-        if quantity is not None and not self.retry_ready():
+        if not self.retry_ready():
             with db.transaction(self.connection):
                 db.record_order_response(self.connection, order_id, "rejected", responded_at=self.now())
                 db.finish_plan(self.connection, plan["plan_id"])
             raise StopRun("STOP_FILE" if os.path.lexists(self.stop_path) else "OUTSIDE_ORDER_WINDOW", "failed")
+        reason = "initial"
+        if quantity is not None:
+            reason = "ioc_remainder"
+        elif prior_order_id is not None:
+            reason = "confirmed_rejection"
+        kpi.record_dispatch(self.connection, order_id, check_id, self.now(), request["quantity"],
+                            self.settings["execution"]["order_type"], reason, prior_order_id=prior_order_id, book=book)
         try:
             reply = self.services.place(dict(request))
             status, order_no = reply.get("status"), reply.get("order_no")
@@ -636,11 +681,27 @@ class _Run:
             # 검증되지 않은 데이터로 전략/수량 계산에 진입하지 않는다. runs에 실패 사유를 남긴다.
             raise StopRun("DATA_INVALID")
         self.targets = _targets(self.services.target_weights(self.market, self.day, self.settings), self.day, self.settings)
+        account_started = self.now()
         before = self.account(snapshot=True)
+        account_observed = self.now()
+        quotes = self.market["quotes"]
+        kpi.record_observation(self.connection, self.run_id, "initial_account", account_started, account_observed, payload={
+            "positions": {ticker: int(quantity) for ticker, quantity in before["positions"].items()},
+            "sellable": {ticker: int(quantity) for ticker, quantity in before["sellable"].items()},
+            "market_values": {ticker: float(value) for ticker, value in before["market_values"].items()},
+            "cash_available": float(before["cash_available"]),
+            "cash": before["cash"],
+            "reference_prices": {ticker: kpi.number(quote.get("price")) if isinstance(quote, Mapping) else None
+                                 for ticker, quote in quotes.items()},
+        })
         plans, duplicates = _plans(self.services.order_plans(self.targets, self.market, before, self.settings))
         with db.transaction(self.connection):
             db.save_targets(self.connection, self.run_id, self.targets)
             self.save_plans(plans)
+            planned_at = self.now()
+            kpi.save_initial_plans(self.connection, plans, quotes, planned_at)
+            self.connection.execute("UPDATE kpi_run_contexts SET policy=json_set(policy, '$.plan_saved_at', ?) WHERE run_id=?",
+                                    (planned_at.isoformat(), self.run_id))
         if mode == "plan" or duplicates:
             blocked = self.gate(plans, before, duplicates)
             if mode == "plan" and not blocked and not duplicates and any(
@@ -708,7 +769,7 @@ def unresolved_alert(connection, reason, notifier):
 
 
 def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="paper", mode="plan",
-                  confirm_live=False, execution_date=None, clock=kst_now, notifier=None) -> RunResult:
+                  confirm_live=False, execution_date=None, clock=kst_now, notifier=None, trigger=None) -> RunResult:
     if env not in KIS_ENV or mode not in ("plan", "trade", "settle"):
         raise ValueError("env 또는 mode가 잘못됐습니다")
     if env == "live" and mode != "plan" and not confirm_live:
@@ -726,6 +787,7 @@ def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="pap
             # 다른 프로세스가 잡은 잠금과는 별개인 locked 기록을 원자적으로 완료한다.
             with db.transaction(connection):
                 db.start_run(connection, run_id, started)
+                kpi.save_run_context(connection, run_id, day, env, mode, settings, trigger=trigger)
                 db.finish_run(connection, run_id, "locked", started, "EXECUTION_LOCKED")
             if mode != "settle":
                 notifier.send("skip", "EXECUTION_LOCKED")
@@ -733,6 +795,8 @@ def run_rebalance(services, *, settings, db_path, lock_path, stop_path, env="pap
         with db.transaction(connection):
             interrupted = db.fail_interrupted_runs(connection, run_id, started)
             db.start_run(connection, run_id, started)
+            environment = "offline" if isinstance(services, OfflinePlan) else env
+            kpi.save_run_context(connection, run_id, day, environment, mode, settings, trigger=trigger)
         status, reason = "ok", None
         run = _Run(connection, run_id, day, settings, services, notifier, stop_path, clock)
         try:
@@ -798,6 +862,7 @@ def main(argv=None, *, services=None):
     parser.add_argument("--env", choices=KIS_ENV, default="paper")
     parser.add_argument("--mode", choices=("plan", "trade", "settle"), default="plan")
     parser.add_argument("--confirm-live", action="store_true")
+    parser.add_argument("--trigger", choices=("scheduled", "manual"), help="실행 출처 기록")
     parser.add_argument("--settings", type=Path, default=ROOT / "config" / "settings.yaml")
     parser.add_argument("--input", type=Path, help="계좌 접속 없는 계획 검증용 JSON")
     parser.add_argument("--db", type=Path, help="SQLite 저장 위치")
@@ -841,7 +906,7 @@ def main(argv=None, *, services=None):
         logging.getLogger().addHandler(LogAlerts(notifier))
     result = run_rebalance(services, settings=settings, db_path=db_path, lock_path=ROOT / "data" / "rebalance.lock",
                            stop_path=ROOT / "STOP", env=args.env, mode=args.mode, confirm_live=args.confirm_live,
-                           execution_date=day, notifier=notifier)
+                           execution_date=day, notifier=notifier, trigger=args.trigger)
     if "run_report" in notifier.events:  # 이 실행이 DB에 남긴 기록을 알림으로도 보낸다. 실패해도 실행 결과는 그대로다
         try:
             with closing(db.connect(db_path)) as connection:

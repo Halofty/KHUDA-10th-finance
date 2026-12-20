@@ -93,7 +93,8 @@ def test_connect_creates_operational_tables(tmp_path):
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert tables == {
             "runs", "targets", "order_plans", "orders", "fills", "snapshots", "reconciliations", "market_day_checks",
-            "reconciliation_resolutions",
+            "reconciliation_resolutions", "kpi_run_contexts", "kpi_initial_plans", "kpi_order_checks",
+            "kpi_order_dispatches", "kpi_observations", "kpi_operator_events", "kpi_report_revisions",
         }
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 

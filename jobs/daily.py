@@ -7,6 +7,7 @@ import argparse
 from contextlib import closing
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -20,7 +21,7 @@ from khuda_quant.execution.reconcile import reconcile
 from khuda_quant.kis.kis_broker import KisBroker
 from khuda_quant.market_day import is_rebalance_day, is_trading_day
 from khuda_quant.reporting.notifier import Notifier
-from khuda_quant.store import db
+from khuda_quant.store import db, kpi
 from khuda_quant.store.locking import execution_lock, reconciliation_lock_path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,9 +35,13 @@ def scheduled_today(day):
 
 
 def expected_positions(connection):
+    return position_baseline(connection)[0]
+
+
+def position_baseline(connection):
     """주문 전 수량에 해당 실행의 체결만 한 번 반영한다."""
     # B18. 운영자가 확인한 실잔고는 그 이후 새 주문이 생기기 전까지 대조 기준으로 사용한다.
-    confirmed = db.manually_confirmed_positions(connection)
+    confirmed = db.manually_confirmed_positions(connection, with_time=True)
     if confirmed is not None:
         return confirmed
     # B12. 주문 요청이 있는 실행을 우선한다. 일부 체결 후 실패한 실행도 포함한다.
@@ -55,16 +60,19 @@ def expected_positions(connection):
         LIMIT 1
     """).fetchone()
     if last is None:
-        return None  # 이전 기록이 없다는 뜻이다. 보유 0주와 구분한다.
+        return None, None  # 이전 기록이 없다는 뜻이다. 보유 0주와 구분한다.
     run_id = last[0]
     positions = db.initial_positions(connection, run_id)
     if positions is None:
-        return None
+        return None, None
     for fill in db.fills_for_run(connection, run_id):
         ticker = fill["ticker"]
         change = fill["quantity"] if fill["side"] == "buy" else -fill["quantity"]
         positions[ticker] = positions.get(ticker, 0) + change
-    return positions
+    captured = connection.execute(
+        "SELECT captured_at FROM snapshots WHERE run_id=? ORDER BY snapshot_id LIMIT 1", (run_id,),
+    ).fetchone()[0]
+    return positions, captured
 
 
 def check_runs(connection, today, scheduled, notify):
@@ -81,7 +89,8 @@ def check_runs(connection, today, scheduled, notify):
     return runs
 
 
-def run_daily(connection, run_id, expected, actual, prices, expected_session, *, scheduled, notify, runs=None):
+def run_daily(connection, run_id, expected, actual, prices, expected_session, *, scheduled, notify, runs=None,
+              capture_kpi=False, baseline_at=None):
     """장 마감 뒤 계좌 수량·시세·실행 상태를 점검하고 보고한다."""
     today = datetime.now(KST).date()
     if not is_trading_day(today):
@@ -90,13 +99,22 @@ def run_daily(connection, run_id, expected, actual, prices, expected_session, *,
     if runs is None:
         runs = check_runs(connection, today, scheduled, notify)
 
+    check_started = datetime.now(KST)
+    differences = None
     if expected is None:
         notify("error", "잔고 대조 생략. SQLite에 기준 잔고 기록이 없습니다.")
     else:
         # reconcile이 넘기는 목록을 Notifier가 받는 이벤트와 문자열로 바꾼다.
         def mismatch(_event, details):
             notify("mismatch", json.dumps(details, ensure_ascii=False))
-        reconcile(connection, run_id, expected, actual, notify=mismatch)
+        differences = reconcile(connection, run_id, expected, actual, notify=mismatch)
+    if capture_kpi:
+        kpi.record_observation(
+            connection, run_id, "position_check", check_started, datetime.now(KST),
+            payload=None if differences is None else {"expected": expected, "differences": len(differences),
+                                                       "baseline_at": baseline_at},
+            error_code="NO_BASELINE" if differences is None else None,
+        )
 
     latest = {}
     session = pd.Timestamp(expected_session)
@@ -132,22 +150,89 @@ def run_daily(connection, run_id, expected, actual, prices, expected_session, *,
     return report
 
 
+def observe(connection, run_id, kind, read, *, optional=False):
+    started = datetime.now(KST)
+    try:
+        payload = read()
+    except Exception as error:
+        kpi.record_observation(connection, run_id, kind, started, datetime.now(KST), error_code=type(error).__name__)
+        if optional:
+            return None
+        raise
+    kpi.record_observation(connection, run_id, kind, started, datetime.now(KST), payload=payload)
+    return payload
+
+
+def capture_orders(connection, run_id, broker, day):
+    return observe(connection, run_id, "orders", lambda: broker.order_observation(day), optional=True) is not None
+
+
+def capture_positions(connection, run_id, broker):
+    read = getattr(broker, "position_observation", None)
+    if not callable(read):
+        read = lambda: {"positions": broker.positions()}
+    return observe(connection, run_id, "positions", read)["positions"]
+
+
+def capture_pre_close(connection, run_id, broker, day):
+    orders_ok = capture_orders(connection, run_id, broker, day)
+    positions = capture_positions(connection, run_id, broker)
+    rows = connection.execute(
+        "SELECT DISTINCT p.ticker FROM order_plans p JOIN kpi_run_contexts c USING (run_id) "
+        "WHERE c.execution_date=? AND c.mode IN ('plan', 'trade')",
+        (day.isoformat(),),
+    )
+    tickers = sorted(positions.keys() | {row["ticker"] for row in rows})
+
+    def valuation_prices():
+        prices = {}
+        for ticker in tickers:
+            try:
+                quote = broker.quote(ticker)
+                prices[ticker] = {"price": kpi.number(quote.get("price")), "received_at": quote.get("quote_received_at")}
+            except Exception as error:
+                prices[ticker] = {"error_code": type(error).__name__}
+        return prices
+
+    prices = observe(connection, run_id, "valuation", valuation_prices)
+    return orders_ok and all((row.get("price") or 0) > 0 for row in prices.values())
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="장 마감 후 잔고 대조와 일일 보고. 주문은 내지 않습니다.")
     parser.add_argument("--env", choices=KIS_ENV, default="paper")
     parser.add_argument("--settings", type=Path, default=ROOT / "config" / "settings.yaml")
     parser.add_argument("--db", type=Path, help="리밸런싱에 사용한 SQLite 파일")
+    parser.add_argument("--capture", choices=("pre-close",), help="장중 주문·잔고·평가 시세 조회만 기록")
+    parser.add_argument("--trigger", choices=("scheduled", "manual"), help="실행 출처 기록")
+    parser.add_argument("--kpi-report", action="store_true", help="일일 점검 종료 뒤 KPI 집계 저장 및 알림")
+    parser.add_argument("--kpi-config", type=Path, default=ROOT / "config" / "kpi.yaml", help="KPI 설정 파일")
     args = parser.parse_args(argv)
     settings = yaml.safe_load(args.settings.read_text(encoding="utf-8")) or {}
     if settings.get("paper_only") and args.env == "live":
         parser.error("모의 전용 설정을 실전 환경에서 사용할 수 없습니다")
-    notify = Notifier(settings.get("notify")).send
+    notifier = Notifier(settings.get("notify"))
     path = args.db or ROOT / "data" / f"operations-{args.env}.sqlite3"
+    started, run_id = datetime.now(KST), uuid4().hex
+    result = _run_daily_job(args, settings, path, notifier.send, started, run_id)
+    if args.kpi_report and not args.capture:
+        from jobs.kpi_report import publish_after_daily
+
+        try:
+            publish_after_daily(path, args.env, run_id, notifier, config_path=args.kpi_config, now=datetime.now(KST))
+        except Exception as error:
+            logging.warning("일일 점검 후 KPI 보고 실패: %s", type(error).__name__)
+    return result
+
+
+def _run_daily_job(args, settings, path, notify, started, run_id):
     # 수동 잔고 해결 도중 이전 기준으로 새 불일치를 기록하지 않게 같은 DB의 잠금을 사용한다.
     with execution_lock(reconciliation_lock_path(path)) as acquired, closing(db.connect(path)) as connection:
-        started = datetime.now(KST)
-        day, run_id = started.date(), uuid4().hex
-        db.start_run(connection, run_id, started, job="daily")
+        day = started.date()
+        mode = "pre_close" if args.capture else "daily"
+        with db.transaction(connection):
+            db.start_run(connection, run_id, started, job="kpi_capture" if args.capture else "daily")
+            kpi.save_run_context(connection, run_id, day, args.env, mode, settings, trigger=args.trigger)
         if not acquired:
             db.finish_run(connection, run_id, "locked", datetime.now(KST), "RECONCILIATION_LOCKED")
             notify("error", "DAILY_RECONCILIATION_LOCKED")
@@ -156,12 +241,19 @@ def main(argv=None):
             if not is_trading_day(day):
                 db.finish_run(connection, run_id, "skipped", datetime.now(KST), "MARKET_CLOSED")
                 return 0
+            if args.capture:
+                ok = capture_pre_close(connection, run_id, KisBroker(KIS_ENV[args.env]), day)
+                db.finish_run(connection, run_id, "ok" if ok else "failed", datetime.now(KST),
+                              None if ok else "KPI_CAPTURE_INCOMPLETE")
+                return 0 if ok else 1
             scheduled = scheduled_today(day)
             # KIS가 응답하지 않는 날에도 실행 누락은 먼저 알린다.
             runs = check_runs(connection, day, scheduled, notify)
-            expected = expected_positions(connection)
-            # 잔고 수량만 조회한다. 매도 가능 수량이나 주문 API는 필요하지 않다.
-            actual = KisBroker(KIS_ENV[args.env]).positions()
+            expected, baseline_at = position_baseline(connection)
+            # 증권사 주문 내역과 잔고를 각각 조회한다. 신규 주문과 취소는 수행하지 않는다.
+            broker = KisBroker(KIS_ENV[args.env])
+            capture_orders(connection, run_id, broker, day)
+            actual = capture_positions(connection, run_id, broker)
             prices = {}
             fetcher = FdrFetcher()
             for ticker in actual:
@@ -172,7 +264,7 @@ def main(argv=None):
                     # 누락된 종목은 run_daily에서 알리고 평가금액은 미확인으로 남긴다.
                     continue
             report = run_daily(connection, run_id, expected, actual, prices, day,
-                               scheduled=scheduled, notify=notify, runs=runs)
+                               scheduled=scheduled, notify=notify, runs=runs, capture_kpi=True, baseline_at=baseline_at)
             if expected is None or report["market_value"] is None:
                 db.finish_run(connection, run_id, "failed", datetime.now(KST), "DAILY_DATA_MISSING")
                 return 1

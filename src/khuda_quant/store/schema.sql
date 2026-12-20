@@ -125,8 +125,91 @@ CREATE TABLE IF NOT EXISTS market_day_checks (
     checked_at TEXT NOT NULL
 );
 
+-- 운영 원장을 변경하지 않고 KPI를 다시 계산할 수 있는 시점별 근거를 저장한다.
+CREATE TABLE IF NOT EXISTS kpi_run_contexts (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(run_id),
+    execution_date TEXT NOT NULL,
+    environment TEXT NOT NULL CHECK (environment IN ('paper', 'live', 'offline')),
+    mode TEXT NOT NULL CHECK (mode IN ('plan', 'trade', 'settle', 'pre_close', 'daily')),
+    policy TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kpi_initial_plans (
+    plan_id TEXT PRIMARY KEY NOT NULL REFERENCES order_plans(plan_id),
+    planned_at TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity >= 0),
+    reference_price REAL CHECK (reference_price > 0),
+    limit_price REAL CHECK (limit_price > 0)
+);
+
+CREATE TABLE IF NOT EXISTS kpi_order_checks (
+    check_id INTEGER PRIMARY KEY,
+    plan_id TEXT NOT NULL REFERENCES order_plans(plan_id),
+    checked_at TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK (stage IN ('plan', 'new', 'reorder', 'revise')),
+    quantity INTEGER NOT NULL CHECK (quantity >= 0),
+    limit_price REAL CHECK (limit_price > 0),
+    reasons TEXT NOT NULL,
+    inputs TEXT NOT NULL
+);
+
+-- 외부 호출 직전에 저장한 기록이다. 프로세스 중단 시 실제 접수는 주문 조회로 대조한다.
+CREATE TABLE IF NOT EXISTS kpi_order_dispatches (
+    dispatch_id INTEGER PRIMARY KEY,
+    order_id INTEGER NOT NULL REFERENCES orders(id),
+    check_id INTEGER REFERENCES kpi_order_checks(check_id),
+    attempted_at TEXT NOT NULL,
+    quantity INTEGER CHECK (quantity > 0),
+    order_type TEXT,
+    reason TEXT NOT NULL,
+    prior_order_id INTEGER REFERENCES orders(id),
+    book TEXT
+);
+
+-- 성공한 빈 조회와 실패를 구분한다. 재조회와 후속 대조도 새 행으로 남긴다.
+CREATE TABLE IF NOT EXISTS kpi_observations (
+    observation_id INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES kpi_run_contexts(run_id),
+    kind TEXT NOT NULL CHECK (kind IN ('initial_account', 'orders', 'positions', 'valuation', 'position_check')),
+    started_at TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    payload TEXT,
+    error_code TEXT,
+    CHECK ((payload IS NULL) != (error_code IS NULL))
+);
+
+-- 예약표, STOP 전환, 실제 알림 수신처럼 주문 DB에서 추론할 수 없는 근거다.
+CREATE TABLE IF NOT EXISTS kpi_operator_events (
+    environment TEXT NOT NULL CHECK (environment IN ('paper', 'live')),
+    event_key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('scheduled', 'stop_created', 'stop_cleared', 'incident', 'slack_received',
+                                     'manual_intervention', 'recovery_started', 'recovery_passed', 'recovery_failed',
+                                     'position_adjustment')),
+    occurred_at TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    trial INTEGER NOT NULL CHECK (trial IN (0, 1)),
+    ticker TEXT,
+    quantity INTEGER,
+    PRIMARY KEY (environment, event_key, kind),
+    CHECK ((kind = 'position_adjustment' AND ticker IS NOT NULL AND quantity IS NOT NULL AND quantity != 0)
+           OR (kind != 'position_adjustment' AND ticker IS NULL AND quantity IS NULL))
+);
+
+CREATE TABLE IF NOT EXISTS kpi_report_revisions (
+    environment TEXT NOT NULL CHECK (environment IN ('paper', 'live')),
+    first_day TEXT NOT NULL,
+    last_day TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    captured_at TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (environment, first_day, last_day, revision)
+);
+
 -- 미완료 주문이나 실행별 미해결 대조 결과를 찾는 조회를 빠르게 하기 위한 인덱스다.
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_reconciliations_run ON reconciliations(run_id, status);
+CREATE INDEX IF NOT EXISTS idx_kpi_checks_plan ON kpi_order_checks(plan_id, stage);
+CREATE INDEX IF NOT EXISTS idx_kpi_dispatches_order ON kpi_order_dispatches(order_id);
+CREATE INDEX IF NOT EXISTS idx_kpi_observations_run ON kpi_observations(run_id, kind);
 -- 여기까지 문제가 없으면 위에서 시작한 스키마 생성을 확정한다.
 COMMIT;
