@@ -1332,3 +1332,14 @@ def test_ioc_limit_plan_without_price_is_blocked_before_any_order(flow):
     run = flow(execution=IOC, plans=[{"ticker": WINNERS[0], "side": "buy", "quantity": 10, "limit_price": None}])
     assert run.reason == "PLAN_GATE_BLOCKED" and not run.broker.orders
     assert "LIMIT_PRICE_MISSING" in gate_results(run)[WINNERS[0]]
+
+
+def test_paper_account_limit_order_is_cancelled_after_the_wait_and_the_run_goes_on(flow, monkeypatch):
+    """모의 계좌는 ioc_limit을 지정가로 보내 잔량이 남는다(KisBroker.place). 대기 뒤 취소하고 다음 종목으로 넘어간다."""
+    monkeypatch.setattr(KisDouble, "place", lambda self, ticker, side, qty, order_type, price=0: self._new(ticker, side, qty))
+    run = flow(cash=1_200_000, held={LOSER: 5}, fill=lambda n, qty: qty // 2 if n == 1 else qty, execution={**IOC, "fill_wait_sec": 30})
+    assert run.status == "ok" and run.elapsed == timedelta(seconds=30) and run.broker.open_qty() == 0
+    assert [(o["side"], o["qty"], o["filled_qty"], o["cancelled_qty"]) for o in run.broker.orders.values()] == [
+        ("sell", 5, 2, 3), ("buy", 47, 47, 0), ("buy", 113, 113, 0)]  # 취소한 잔량은 다시 주문하지 않는다
+    assert run.query("SELECT kind, status FROM orders ORDER BY id") == [
+        ("new", "accepted"), ("cancel", "accepted"), ("new", "accepted"), ("new", "accepted")]

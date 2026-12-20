@@ -10,6 +10,7 @@
 # - target_weights: 등록된 전략 실행 / account: 잔고 + 주문 가능 금액 / order_plans: plan_orders 결과를 이름 붙은 행으로
 #     order_type이 ioc_limit이면 계획마다 주문 단가(limit_price = 현재가 ± limit_band, 호가 단위)를 붙인다
 #     ioc_limit은 잔량이 바로 취소되어 정정이 없다 (on_unfilled: cancel, max_retries: 0만 받는다)
+#     모의 계좌는 KisBroker.place가 같은 단가의 지정가로 보낸다. 남은 수량은 fill_tracker가 fill_wait_sec 뒤 취소한다
 # - place: KisError(거절) → rejected, KisUnknown(응답 없음) → unknown
 #     구분하지 않으면 확실한 거절도 unknown으로 남아 다음 실행이 UNRESOLVED_ORDERS로 막힌다
 # - track: fill_tracker에 broker와 마감 시각(order_window 끝), 주문 접수 때 받은 조직번호(취소에 필요)를 붙여 넘긴다

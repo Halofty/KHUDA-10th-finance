@@ -12,6 +12,7 @@
 # - execution: 체결 정책 — 전략팀 요구사항 명세 8-3, 8-8 참고
 #     order_type: ioc_limit               # ioc_limit(IOC지정가: 바로 체결, 잔량 자동 취소) | best_limit(최유리지정가) | market(시장가)
 #     limit_band: 0.01                    # ioc_limit 전용. 매수는 현재가 +1%, 매도는 -1%까지만 체결 (호가 단위에 맞춤)
+#                                         # 모의 계좌(--env paper)에서는 같은 단가의 지정가로 나가고 잔량은 fill_wait_sec 뒤 취소한다
 #     fill_wait_sec: 30                   # 체결 결과가 조회될 때까지 기다리는 시간(초). best_limit은 180
 #     on_unfilled: cancel                 # ioc_limit은 cancel만. best_limit은 reprice(정정 후 재주문)·keep(유지)도 가능
 #     max_retries: 0                      # 정정 횟수. ioc_limit은 0, best_limit은 3
