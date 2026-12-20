@@ -46,7 +46,7 @@ print(broker.find_orders("069500", "buy"))  # 주문번호를 몰라도 여기�
   - 정리(`settle`)는 종목·방향·수량이 같고 주문 시각이 요청과 30초 안인 주문만 우리 것으로 본다. 신규 주문의 원주문번호는 `0000000000`으로 온다 (12/19 확인)
 - [ ] 주문 직후 몇 초 안에 조회하면 아직 안 보일 수 있는지 (보일 때까지 걸린 시간 기록)
 
-**반대 경우 (보내기 전 끊김)**: 와이파이를 끄거나 `sudo ip link set <iface> down` 뒤 `place` → `KisUnknown`, 다시 연결 후 `find_orders`가 비어 있음. 프로그램은 재전송하지 않는다. 요청 5분 뒤 `--mode settle`이 미접수로 정하며, 같은 DB에서는 그날 그 종목이 `DUPLICATE_TICKER`로 막힌다 (`flow-check.md` B19).
+**반대 경우 (보내기 전 끊김)**: 와이파이를 끄거나 `sudo ip link set <iface> down` 뒤 `place` → `KisUnknown`, 다시 연결 후 `find_orders`가 비어 있음. 프로그램은 재전송하지 않는다. 요청 5분 뒤 `--mode settle`이 미접수로 정하며, 같은 DB에서는 그날 그 종목이 `DUPLICATE_TICKER`로 막힌다. 복원 및 잔고 대조가 완료된 IOC 재실행은 아직 요청하지 않은 다른 종목을 진행할 수 있다 (`flow-check.md` B19).
 
 - [ ] 끊긴 상태에서 10초 안에 `KisUnknown`이 나는지 (`client.TIMEOUT`)
 

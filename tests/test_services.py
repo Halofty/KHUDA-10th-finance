@@ -938,17 +938,59 @@ def test_ioc_limit_sends_each_order_once_without_waiting(flow):
     assert planned == {o["ticker"]: o["limit_price"] for o in run.broker.orders.values()}
 
 
-def test_ioc_limit_partial_fill_reorders_only_the_remainder_then_next_symbol(flow):
+def test_ioc_limit_partial_fill_gives_other_symbols_a_first_order_before_retry(flow):
     run = flow(execution=IOC, fill=lambda n, qty: 10 if n == 1 else qty)
     assert run.status == "ok", run.reason
-    first, second, third = run.broker.orders.values()
+    first, other, retry = run.broker.orders.values()
     assert (first["filled_qty"], first["cancelled_qty"], first["remaining_qty"]) == (10, first["qty"] - 10, 0)
-    assert (second["ticker"], second["qty"], second["limit_price"]) == (first["ticker"], first["qty"] - 10, first["limit_price"])
-    assert second["filled_qty"] == second["qty"] and third["ticker"] != first["ticker"]
+    assert other["ticker"] != first["ticker"] and other["filled_qty"] == other["qty"]
+    assert (retry["ticker"], retry["qty"], retry["limit_price"]) == (
+        first["ticker"], first["qty"] - 10, first["limit_price"],
+    )
+    assert retry["filled_qty"] == retry["qty"]
     assert not run.broker.cancels and run.elapsed == timedelta(seconds=10)
-    assert run.query("SELECT requested_quantity FROM orders ORDER BY id") == [(o["qty"],) for o in (first, second, third)]
+    assert run.query("SELECT requested_quantity FROM orders ORDER BY id") == [(o["qty"],) for o in (first, other, retry)]
     assert any("미체결" in alert and "종료 확인" in alert for alert in run.alerts)
     assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
+
+
+def test_ioc_reorders_rotate_symbols_with_slow_requests_and_delayed_visibility(flow, monkeypatch):
+    # KIS 요청마다 1초, 신규 주문 첫 체결 조회는 아직 표시되지 않는 상황을 재현한다.
+    initialize = KisServices.__init__
+    closed_at = {}
+
+    def delayed_init(service, *args, **kwargs):
+        initialize(service, *args, **kwargs)
+        broker = service.broker
+        observed = set()
+        for name in ("holdings", "cash_available", "quote", "place", "fills"):
+            original = getattr(broker, name)
+
+            def delayed(*args, method=original, method_name=name, **kwargs):
+                service.sleep(1)
+                if method_name == "fills" and args[0] not in observed:
+                    observed.add(args[0])
+                    return None
+                result = method(*args, **kwargs)
+                if method_name == "fills" and result is not None and not result["remaining_qty"]:
+                    closed_at[result["order_no"]] = service.clock()
+                return result
+
+            setattr(broker, name, delayed)
+
+    monkeypatch.setattr(KisServices, "__init__", delayed_init)
+    run = flow(execution=IOC, fill=lambda n, qty: 0)
+    assert run.status == "ok", run.reason
+    orders = list(run.broker.orders.values())
+    assert [order["ticker"] for order in orders] == list(WINNERS) * 4, run.elapsed
+    assert all(order["cancelled_qty"] == order["qty"] and not order["remaining_qty"] for order in orders)
+    for ticker in WINNERS:
+        requests = [order for order in orders if order["ticker"] == ticker]
+        for earlier, later in zip(requests, requests[1:]):
+            sent_at = datetime.combine(MONDAY.date(), datetime.strptime(later["order_time"], "%H%M%S").time(),
+                                       tzinfo=MONDAY.tzinfo)
+            assert sent_at - closed_at[earlier["order_no"]] >= timedelta(seconds=10)
+    assert run.elapsed < timedelta(minutes=3, seconds=18)
 
 
 def test_ioc_limit_below_market_stops_after_three_additional_orders_for_the_day(flow):
@@ -991,6 +1033,53 @@ def test_ioc_sell_reorders_at_the_first_sell_floor(flow, monkeypatch):
     assert [(o["side"], o["qty"], o["limit_price"]) for o in run.broker.orders.values()] == [
         ("sell", 6, limit), ("sell", 4, limit)]
     assert run.broker.held[LOSER] == 4
+
+
+@pytest.mark.parametrize("band,rise", [(0.01, 0.004), (0.01, 0.006), (0.02, 0.006)])
+def test_ioc_retry_fills_original_planned_quantity_inside_the_first_price_limit(flow, monkeypatch, band, rise):
+    ticker = WINNERS[0]
+    monkeypatch.setitem(SETTINGS, "max_order_krw", 10_000_000)
+    real = KisDouble._price
+    monkeypatch.setattr(KisDouble, "_price", lambda self, t: (
+        int(real(self, t) * (1 + rise)) if t == ticker and self.orders else real(self, t)
+    ))
+    run = flow(execution={**IOC, "limit_band": band}, cash=20_000_000,
+               weights={LOSER: 0, ticker: 0.4, WINNERS[1]: 0},
+               fill=lambda n, qty: qty // 2 if n == 1 else qty)
+    assert run.status == "ok", run.reason
+    orders = list(run.broker.orders.values())
+    assert [order["qty"] for order in orders] == [556, 278], run.alerts
+    assert [order["filled_qty"] for order in orders] == [278, 278]
+    assert orders[0]["limit_price"] == orders[1]["limit_price"]
+    assert run.broker.held[ticker] == 556
+
+
+def test_ioc_retry_still_checks_available_cash_after_partial_fill(flow, monkeypatch):
+    ticker = WINNERS[0]
+    available = KisDouble.cash_available
+    monkeypatch.setattr(KisDouble, "cash_available", lambda self, t: (
+        0 if self.orders and t == ticker else available(self, t)
+    ))
+    plans = [{"ticker": ticker, "side": "buy", "quantity": 10, "limit_price": 14505}]
+    run = flow(execution=IOC, plans=plans, fill=lambda n, qty: 6)
+    assert run.status == "ok", run.reason
+    assert len(run.broker.orders) == 1 and run.broker.held[ticker] == 6
+    assert any("IOC 재주문 차단 INSUFFICIENT_CASH" in alert for alert in run.alerts)
+
+
+def test_ioc_retry_checks_target_quantity_when_quote_moves_outside_the_first_limit(flow, monkeypatch):
+    ticker = WINNERS[0]
+    monkeypatch.setitem(SETTINGS, "max_order_krw", 10_000_000)
+    real = KisDouble._price
+    monkeypatch.setattr(KisDouble, "_price", lambda self, t: (
+        int(real(self, t) * 1.03) if t == ticker and self.orders else real(self, t)
+    ))
+    run = flow(execution=IOC, cash=20_000_000,
+               weights={LOSER: 0, ticker: 0.4, WINNERS[1]: 0},
+               fill=lambda n, qty: qty // 2 if n == 1 else qty)
+    assert run.status == "ok", run.reason
+    assert len(run.broker.orders) == 1 and run.broker.held[ticker] == 278
+    assert any("IOC 재주문 차단 TARGET_QUANTITY_LIMIT" in alert for alert in run.alerts)
 
 
 def test_manual_restart_after_rejected_ioc_reorder_retains_original_remainder_and_limit(flow, monkeypatch):
@@ -1082,6 +1171,49 @@ def test_response_lost_during_ioc_reorder_is_matched_by_actual_request_quantity(
     assert resumed.query("SELECT requested_quantity,status,order_no FROM orders ORDER BY id") == [
         (10, "accepted", "N1"), (4, "accepted", "N2")]
     assert resumed.query("SELECT sum(quantity) FROM fills") == [(8,)]
+
+
+@pytest.mark.parametrize("recover_later", [False, True])
+def test_recovered_unknown_sell_retry_does_not_block_an_unattempted_buy(flow, monkeypatch, recover_later):
+    # 매도 재주문의 응답 유실로 매수가 아직 시작되지 않았더라도, 복원 및 대조 후에는 매수를 재개한다.
+    plans = [{"ticker": LOSER, "side": "sell", "quantity": 6,
+              "limit_price": ioc_limit_price("sell", {
+                  "price": int(CLOSES.loc[pd.Timestamp(MONDAY.date()), LOSER]),
+                  "lower_limit": 1, "upper_limit": 200_000,
+              }, 0.01)},
+             {"ticker": WINNERS[0], "side": "buy", "quantity": 10, "limit_price": 14505}]
+    original = KisDouble.place
+
+    def lose_second(self, *args):
+        response = original(self, *args)
+        if len(self.orders) == 2:
+            raise KisUnknown("응답 없음")
+        return response
+
+    with monkeypatch.context() as patched:
+        patched.setattr(KisDouble, "place", lose_second)
+        if recover_later:
+            patched.setattr(KisServices, "settle", lambda self, connection, cancel: None)
+        run = flow(execution=IOC, plans=plans, held={LOSER: 10},
+                   fill=lambda n, qty: 2 if n <= 2 else qty)
+    assert run.reason == "ORDER_UNKNOWN"
+    assert [o["ticker"] for o in run.broker.orders.values()] == [LOSER, LOSER]
+    resumed = flow(execution=IOC, plans=plans, broker=run.broker,
+                   start=MONDAY + timedelta(minutes=3))
+    assert resumed.status == "ok", resumed.reason
+    assert [o["ticker"] for o in resumed.broker.orders.values()] == [LOSER, LOSER, WINNERS[0]]
+    assert resumed.broker.held[LOSER] == 6 and resumed.broker.held[WINNERS[0]] == 10
+    assert resumed.query("SELECT status FROM reconciliations ORDER BY rowid") == [("resolved",), ("resolved",)]
+
+
+def test_successful_ioc_run_still_blocks_an_ordinary_duplicate_trade(flow):
+    first = {"ticker": WINNERS[0], "side": "buy", "quantity": 5, "limit_price": 14505}
+    untouched = {"ticker": WINNERS[1], "side": "buy", "quantity": 5, "limit_price": 100000}
+    run = flow(execution=IOC, plans=[first])
+    assert run.status == "ok"
+    resumed = flow(execution=IOC, plans=[first, untouched], broker=run.broker,
+                   start=MONDAY + timedelta(minutes=1))
+    assert resumed.reason == "PLAN_GATE_BLOCKED" and len(resumed.broker.orders) == 1
 
 
 def test_unseen_ioc_retry_is_not_treated_as_explicit_rejection(flow, monkeypatch):
