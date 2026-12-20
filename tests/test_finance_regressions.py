@@ -243,14 +243,15 @@ def test_restore_pair_if_std_replace_fails(tmp_path, monkeypatch, first_save):
     assert files() == previous
 
 
-def test_three_equal_weights_keep_both_extra_shares(flow, monkeypatch):
+def test_three_equal_weights_floor_and_keep_cash(flow, monkeypatch):
     monkeypatch.setattr(KisDouble, "_price", lambda self, ticker: 15500)
     weights = dict.fromkeys(CODES, 0.3)
     prices = dict.fromkeys(CODES, 15500)
     rows = plan_orders("previous", weights, {}, prices, 2_000_000, 2_000_000)
     held = {r[2]: r[4] for r in rows}
-    assert sorted(held.values()) == [38, 39, 39]
-    run = flow(held=held, cash=202_000, weights=weights)
+    # 600,000 / 15,500 = 38.7주 → 38주. 내림으로 남은 금액은 더 사지 않고 현금으로 둔다.
+    assert sorted(held.values()) == [38, 38, 38]
+    run = flow(held=held, cash=233_000, weights=weights)
     assert run.status == "ok", run.reason
     assert run.broker.held == held
     assert not run.broker.orders

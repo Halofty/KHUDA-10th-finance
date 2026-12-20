@@ -42,31 +42,22 @@ def calculate():
             winners = sorted(CODES, key=lambda t: (-score[t], t))[:2]
             desired = {t: equity * Decimal("0.4") / px[t] if t in winners else Decimal(0) for t in CODES}
             floors = {t: int(desired[t].to_integral_value(rounding=ROUND_FLOOR)) for t in CODES}
-            final = floors.copy()
-            buyers = [t for t in CODES if desired[t] > held[t]]
-            pool = sum((desired[t] - floors[t]) * px[t] for t in buyers)
+            # 내림으로 남은 금액은 다른 종목에 나눠 사지 않고 현금으로 둔다.
             sale = sum(max(held[t] - floors[t], 0) * px[t] for t in CODES)
-            normal_buy = sum(max(floors[t] - held[t], 0) * px[t] for t in buyers)
-            free = (cash + sale * (1 - RATE)) / (1 + RATE) - normal_buy
-            if free < 0:
-                raise ValueError("예제의 기본 매수 물량이 예산을 초과합니다")
-            left = min(pool, free)
-            for t in sorted(buyers, key=lambda t: (-(desired[t] - floors[t]), t)):
-                if desired[t] > floors[t] and left >= px[t]:
-                    final[t] += 1
-                    left -= px[t]
+            buy = sum(max(floors[t] - held[t], 0) * px[t] for t in CODES)
+            if buy > (cash + sale * (1 - RATE)) / (1 + RATE):
+                raise ValueError("예제의 매수 물량이 예산을 초과합니다")
             for t in CODES:
-                delta = final[t] - held[t]
+                delta = floors[t] - held[t]
                 traded = delta * px[t]
                 fee = abs(traded) * RATE
                 cash -= traded + fee
                 fees += fee
                 decisions.append(dict(date=day, as_of=signal, ticker=t, momentum=round(score[t], 8),
                                       weight="0.4" if t in winners else "0", close=px[t],
-                                      before=held[t], exact=round(desired[t], 6), floor=floors[t],
-                                      pool_krw=round(pool, 6), extra=final[t]-floors[t],
-                                      after=final[t], trade=delta, fee=fee))
-            held = final
+                                      before=held[t], exact=round(desired[t], 6),
+                                      after=floors[t], trade=delta, fee=fee))
+            held = floors
         records.append(dict(date=day, **held, cash=cash,
                             equity=cash + sum(held[t] * px[t] for t in CODES), fee=fees))
     return records, decisions

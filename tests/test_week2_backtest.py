@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = ["--settings", "tests/fixtures/momentum_mock.yaml"]
 
 
-def test_month_with_residual_buys(tmp_path):
+def test_month_matches_independent_check(tmp_path):
     for args in (["jobs/backtest.py", *SETTINGS, "--output", str(tmp_path)],
                  ["examples/week2/check_month.py", str(tmp_path)],
                  ["jobs/backtest.py", *SETTINGS, "--strategy", "targets", "--targets",

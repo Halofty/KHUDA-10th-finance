@@ -1,4 +1,4 @@
-# 목표 비중 → 정수 주 주문 계획 (내림)
+# 목표 비중 → 정수 주 주문 계획 (내림. 내림으로 남은 금액은 다른 종목에 나눠 사지 않고 현금으로 둔다)
 # - 목표에 없는 보유 종목: 미정 (비중 0과 누락의 의미, docs/planning.md). 임시안은 비중 0으로 보고 매도
 # - 매도 먼저, 매수는 주문 가능 금액 × (1 - 버퍼) 안에서
 # - 지정가는 호가 단위에 맞춘다. 계획은 run_id로 묶어 주문 전에 store에 먼저 기록
@@ -29,31 +29,6 @@ def target_shares(equity, weight, price):
     return nearest if abs(exact - nearest) <= Decimal("1e-12") else exact
 
 
-def _allocation(tickers, weights, prices, equity):
-    """보유량과 무관하게 정수 주 목표를 정한다. 잔여금은 소수 부분이 큰 순으로 배분한다."""
-    floors, extras = {}, []
-    pool = Decimal(0)
-    fractions = []
-    for ticker in tickers:
-        weight = weights.get(ticker, 0)
-        if not weight:
-            floors[ticker] = 0
-            continue
-        price = _decimal(prices[ticker])
-        exact = target_shares(equity, weight, price)
-        floors[ticker] = int(exact)
-        fraction = exact - floors[ticker]
-        if fraction:
-            pool += fraction * price
-            fractions.append((ticker, fraction, price))
-    # 동률이면 기존 정렬(높은 목표 비중, 종목코드 순)을 유지한다.
-    for ticker, _, price in sorted(fractions, key=lambda row: -row[1]):
-        if price <= pool:
-            extras.append(ticker)
-            pool -= price
-    return floors, extras
-
-
 def _rounded_limit(ticker, side, limit_prices, tick_sizes):
     if limit_prices is None or ticker not in limit_prices:
         return None
@@ -80,17 +55,15 @@ def plan_orders(run_id, weights, holdings, prices, equity, buying_power, *,
         raise ValueError("목표 비중 합계는 1 이하, 버퍼는 1 미만이어야 합니다.")
     budget = buying_power * (1 - buffer)
     tickers = sorted(set(weights) | set(holdings), key=lambda t: (-weights.get(t, 0), t))
-    floors, extras = _allocation(tickers, weights, prices, equity)
-    extra_set = set(extras)
-    sells, buys = [], {}
-    extra_cost = {}
+    sells, buys = [], []
 
     for ticker in tickers:
         held = _decimal(holdings.get(ticker, 0))
         if held != int(held):
             raise ValueError("보유 수량은 정수여야 합니다.")
-        # 지난번 잔여금으로 산 주식도 최종 목표에 포함해 불필요한 매도·재매수를 막는다.
-        target = floors[ticker] + int(ticker in extra_set)
+        # 정수 주 목표는 보유량과 무관하게 내림한다. 내림으로 남은 금액은 현금으로 보유한다.
+        weight = weights.get(ticker, 0)
+        target = int(target_shares(equity, weight, _decimal(prices[ticker]))) if weight else 0
         delta = target - int(held)
         if not delta:
             continue
@@ -106,28 +79,18 @@ def plan_orders(run_id, weights, holdings, prices, equity, buying_power, *,
                 sells.append((uuid4().hex, run_id, ticker, side, qty, order_limit))
             continue
 
-        # 먼저 기본 수량을 배정한다. 매도 대금은 실제 잔고를 재조회한 뒤에만 사용한다.
+        # 매도 대금은 실제 잔고를 재조회한 뒤에만 사용한다.
         price = _decimal(prices[ticker])
         cost = max(price, limit) if limit is not None else price
         if cost > price:
             # 명시적 매수 지정가가 높으면 목표 원금과 실제 주문 가능 금액을 모두 지킨다.
-            cap = int(target_shares(equity, weights[ticker], cost))
+            cap = int(target_shares(equity, weight, cost))
             delta = min(delta, max(0, cap - int(held)))
-        base = min(delta, max(0, floors[ticker] - int(held)))
-        qty = min(base, int(budget / cost))
+        qty = min(delta, int(budget / cost))
         budget -= qty * cost
-        if qty == base and delta > base:
-            extra_cost[ticker] = cost
         # 예산 한도에 걸린 매수도 0주 계획으로 남겨 체결 후 같은 행을 갱신한다.
-        buys[ticker] = (uuid4().hex, run_id, ticker, side, qty, order_limit)
-
-    # 목표 매수 금액의 잔여분과 실제 주문 가능 금액을 모두 지킨다.
-    for ticker in extras:
-        if ticker in extra_cost and extra_cost[ticker] <= budget:
-            plan_id, run, code, side, qty, limit = buys[ticker]
-            buys[ticker] = (plan_id, run, code, side, qty + 1, limit)
-            budget -= extra_cost[ticker]
-    return sells + list(buys.values())
+        buys.append((uuid4().hex, run_id, ticker, side, qty, order_limit))
+    return sells + buys
 
 
 def save_plans(connection, plans):
