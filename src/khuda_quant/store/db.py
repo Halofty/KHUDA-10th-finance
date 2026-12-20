@@ -479,6 +479,17 @@ def daily_new_order_count(connection, day: date, ticker: str) -> int:
     ).fetchone()[0]
 
 
+def last_order_run_was_unknown(connection, day: date) -> bool:
+    """당일 마지막 신규 요청이 있던 실행에서 주문 응답 유실로 실패했는지 확인한다."""
+    row = connection.execute(
+        "SELECT r.status,r.skip_reason FROM orders o JOIN order_plans p USING(plan_id) "
+        "JOIN runs r USING(run_id) "
+        "WHERE o.kind='new' AND date(o.requested_at,'+9 hours')=? ORDER BY o.id DESC LIMIT 1",
+        (day.isoformat(),),
+    ).fetchone()
+    return row is not None and row["status"] == "failed" and row["skip_reason"] == "ORDER_UNKNOWN"
+
+
 def rejected_reorder_plans(connection, day: date) -> dict[str, dict]:
     """명시적으로 거절된 종목의 최초 계획, 당일 누적 체결과 시도 횟수를 복원한다."""
     history = defaultdict(list)
