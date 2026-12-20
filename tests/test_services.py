@@ -2,6 +2,7 @@
 
 대역은 바깥과 닿는 두 곳뿐이다: KIS(KisDouble)와 시세 내려받기(raw_bars, examples/week2/prices.csv 사용).
 3주차에는 정정 체결 합산, 최유리지정가, 첫 주문 iNAV 검사와 마감 시각을 함께 검증한다.
+맨 아래는 IOC지정가(ioc_limit): 단가 계산, 한 번 내고 끝나는 흐름, 일부 체결, 현금 여유.
 """
 
 from contextlib import closing
@@ -19,6 +20,7 @@ from jobs import rebalance
 from khuda_quant.data.fetchers import FdrFetcher
 from khuda_quant.kis import services as services_module
 from khuda_quant.kis.client import KisError, KisUnknown
+from khuda_quant.kis.kis_broker import ioc_limit_price
 from khuda_quant.kis.services import KisServices
 from khuda_quant.reporting.notifier import Notifier
 
@@ -59,9 +61,10 @@ class KisDouble:
         return {"ticker": ticker, "date": self.clock().date().isoformat(), "price": price, "nav_gap": self.nav_gap,
                 "lower_limit": int(price * 0.7), "upper_limit": int(price * 1.3), "halted": False}
 
-    def _new(self, ticker, side, qty, orig=""):
+    def _new(self, ticker, side, qty, orig="", done=None):
         no = f"N{len(self.orders) + 1}"
-        done, price, sign = self.fill(len(self.orders) + 1, qty), self._price(ticker), 1 if side == "buy" else -1
+        done = self.fill(len(self.orders) + 1, qty) if done is None else done
+        price, sign = self._price(ticker), 1 if side == "buy" else -1
         self.held[ticker] = self.held.get(ticker, 0) + sign * done - self.lost
         self.cash -= sign * done * price
         self.orders[no] = {"order_no": no, "org_no": "91252", "orig_order_no": orig, "ticker": ticker, "side": side, "qty": qty,
@@ -70,11 +73,19 @@ class KisDouble:
                            "order_date": f"{self.clock():%Y%m%d}", "order_time": f"{self.clock():%H%M%S}"}
         return {"order_no": no, "org_no": "91252"}
 
-    def place(self, ticker, side, qty, order_type):
+    def place(self, ticker, side, qty, order_type, price=0):
         self.order_types.append(order_type)
         if self.error:
             raise self.error
-        return self._new(ticker, side, qty)
+        if order_type != "ioc_limit":
+            return self._new(ticker, side, qty)
+        # IOC지정가: 단가가 현재가에 닿을 때만 체결되고, 남은 수량은 거래소가 바로 취소한다 (취소 주문이 따로 생기지 않는다)
+        current = self._price(ticker)
+        marketable = price >= current if side == "buy" else price <= current
+        reply = self._new(ticker, side, qty, done=None if marketable else 0)
+        order = self.orders[reply["order_no"]]
+        order.update(limit_price=price, cancelled_qty=order["remaining_qty"], remaining_qty=0)
+        return reply
 
     def fills(self, order_no, *, day=None):
         order = self.orders[order_no]
@@ -814,3 +825,80 @@ def test_cancelled_buy_continues_to_next_symbol_before_deadline(flow):
     assert run.status == "ok", run.reason
     assert run.query("SELECT kind FROM orders ORDER BY id") == [("new",), ("cancel",), ("new",)]
     assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
+
+
+# --- IOC지정가: 현재가 ± limit_band 단가로 한 번만 내고, 체결되지 않은 수량은 거래소가 바로 취소한다 ---
+IOC = {"order_type": "ioc_limit", "limit_band": 0.01, "on_unfilled": "cancel", "max_retries": 0}
+
+
+@pytest.mark.parametrize("side,price,expected", [
+    ("buy", 14365, 14505),    # 14,508.65 → 5원 단위로 내림
+    ("sell", 6065, 6005),     # 6,004.35 → 5원 단위로 올림
+    ("buy", 1990, 2005),      # 2,009.9: 2,000원 이상이라 5원 단위
+    ("sell", 2010, 1990),     # 1,989.9: 2,000원 미만이라 1원 단위
+    ("buy", 99500, 100000),   # 100,495이지만 상한가 100,000을 넘지 않는다
+])
+def test_ioc_limit_price_follows_tick_and_price_limits(side, price, expected):
+    quote = {"price": price, "lower_limit": 1500, "upper_limit": 100000}
+    assert ioc_limit_price(side, quote, 0.01) == expected
+
+
+def test_ioc_limit_sends_each_order_once_without_waiting(flow):
+    run = flow(cash=1_200_000, held={LOSER: 5}, execution=IOC)
+    assert run.status == "ok", run.reason
+    assert run.broker.order_types == ["ioc_limit"] * 3 and not run.broker.cancels
+    assert run.query("SELECT DISTINCT kind FROM orders") == [("new",)]
+    assert run.elapsed == timedelta(0)  # 3분 대기와 정정이 없다
+    for order in run.broker.orders.values():
+        current, limit = run.broker._price(order["ticker"]), order["limit_price"]
+        assert limit % 5 == 0 and order["filled_qty"] == order["qty"]
+        if order["side"] == "buy":
+            assert current * 1.01 - 5 < limit <= current * 1.01
+        else:
+            assert current * 0.99 <= limit < current * 0.99 + 5
+    planned = dict(run.query("SELECT ticker, limit_price FROM order_plans"))
+    assert planned == {o["ticker"]: o["limit_price"] for o in run.broker.orders.values()}
+
+
+def test_ioc_limit_partial_fill_ends_at_once_and_next_order_goes_out(flow):
+    run = flow(execution=IOC, fill=lambda n, qty: 10 if n == 1 else qty)
+    assert run.status == "ok", run.reason
+    first, second = run.broker.orders.values()
+    assert (first["filled_qty"], first["cancelled_qty"], first["remaining_qty"]) == (10, first["qty"] - 10, 0)
+    assert second["filled_qty"] == second["qty"]
+    assert not run.broker.cancels and run.elapsed == timedelta(0)
+    assert any("미체결" in alert and "종료 확인" in alert for alert in run.alerts)
+    assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
+
+
+def test_ioc_limit_below_market_buys_nothing_and_run_continues(flow):
+    # 단가가 현재가에 닿지 않으면 한 주도 사지 않고 끝난다. 다시 내지 않는다
+    low = [{"ticker": WINNERS[0], "side": "buy", "quantity": 10, "limit_price": 14000}]
+    run = flow(execution=IOC, plans=low)
+    assert run.status == "ok", run.reason
+    (order,) = run.broker.orders.values()
+    assert (order["filled_qty"], order["cancelled_qty"]) == (0, 10) and not run.broker.held.get(WINNERS[0])
+
+
+def test_ioc_limit_keeps_cash_for_the_limit_price(flow):
+    # KIS는 매수 가능 금액을 주문 단가(+1%)로 따진다. 100% 투자 목표여도 그만큼 남겨 주문이 막히지 않는다
+    run = flow(execution=IOC, weights={LOSER: 0, WINNERS[0]: 0.5, WINNERS[1]: 0.5})
+    assert run.status == "ok", run.reason
+    orders = list(run.broker.orders.values())
+    assert len(orders) == 2 and all(o["filled_qty"] == o["qty"] for o in orders)
+    assert sum(o["qty"] * o["limit_price"] for o in orders) <= 2_000_000
+
+
+@pytest.mark.parametrize("execution", [
+    {**IOC, "limit_band": None}, {**IOC, "limit_band": 0}, {**IOC, "limit_band": True},
+    {**IOC, "on_unfilled": "reprice"}, {**IOC, "max_retries": 3},
+])
+def test_ioc_limit_settings_are_checked_at_start(flow, execution):
+    with pytest.raises(ValueError):
+        flow(execution=execution)
+
+
+def test_ioc_limit_plan_without_price_is_blocked_before_any_order(flow):
+    run = flow(execution=IOC, plans=[{"ticker": WINNERS[0], "side": "buy", "quantity": 10, "limit_price": None}])
+    assert run.reason == "PLAN_GATE_BLOCKED" and not run.broker.orders
+    assert "LIMIT_PRICE_MISSING" in gate_results(run)[WINNERS[0]]
