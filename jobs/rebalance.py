@@ -207,6 +207,7 @@ class _Run:
     def __init__(self, connection, run_id, day, settings, services, notifier, stop_path, clock):
         self.connection, self.run_id, self.day = connection, run_id, day
         self.settings, self.services, self.notifier, self.stop_path, self.clock = settings, services, notifier, stop_path, clock
+        self.nav_deferred_tickers = set()  # 이 실행에서 iNAV 한도를 벗어난 종목은 다시 주문하지 않는다.
 
     def now(self):
         return _local_now(self.clock)
@@ -279,8 +280,42 @@ class _Run:
                         cash -= estimated_amount(plan, quote)
             with db.transaction(self.connection):
                 db.set_gate_result(self.connection, plan["plan_id"], reasons, no_order=plan["quantity"] == 0)
-            blocked |= bool(reasons)
+            # iNAV 초과로 보내지 않을 주문의 금액·가용 현금·수량·주문 건수 한도는 사용하지 않는다.
+            # 데이터·시세·STOP·잘못된 계획 등 다른 점검 오류는 기존 실행 차단 조건을 적용한다.
+            if "NAV_GAP_LIMIT" in reasons and set(reasons) <= {
+                "NAV_GAP_LIMIT", "INSUFFICIENT_CASH", "INSUFFICIENT_POSITION", "ORDER_AMOUNT_LIMIT", "DAILY_LIMIT",
+            }:
+                if ticker not in self.nav_deferred_tickers:
+                    self.nav_deferred_tickers.add(ticker)
+                    self.notifier.send("skip", f'{ticker} {plan["side"]} 보류 NAV_GAP_LIMIT')
+            else:
+                blocked |= bool(reasons)
         return blocked
+
+    def recalculate_buys(self, plans, account, *, plan_only=False):
+        """iNAV 보류 종목을 제외하고 실제 가용 현금으로 매수를 다시 계산한다. 나머지 목표 비중은 유지한다."""
+        sells = [p for p in plans if p["side"] == "sell"] if plan_only else []
+        previous = [p for p in plans if p["side"] == "buy"]
+        while True:
+            deferred = self.nav_deferred_tickers.copy()
+            targets = [row for row in self.targets if row["ticker"] not in deferred]
+            buys, duplicates = _plans(self.services.order_plans(targets, self.market, account, self.settings, side="buy"))
+            if any(plan["side"] != "buy" for plan in buys):
+                raise StopRun("BUY_PLAN_INVALID", "skipped" if plan_only else "failed")
+            buys = [p for p in buys if p["ticker"] not in deferred]
+            tickers = {p["ticker"] for p in buys}
+            # 보류한 계획은 DB의 차단 사유와 수량을 보존하며, 그 외 없어졌던 매수는 0주로 갱신한다.
+            buys.extend({**p, "quantity": 0} for p in previous
+                        if p["ticker"] not in deferred and p["ticker"] not in tickers)
+            with db.transaction(self.connection):
+                self.save_plans(buys)
+            # 조회만 하는 plan은 아직 매도 주문 건수가 DB에 없으므로 함께 검사한다.
+            plans_to_check = [p for p in sells if p["ticker"] not in deferred] + buys
+            blocked = self.gate(plans_to_check, account, duplicates) or bool(duplicates)
+            if blocked or deferred == self.nav_deferred_tickers:
+                return buys, blocked
+            # 새로 iNAV 보류된 매수가 예산을 차지했다면 남은 종목의 원래 목표 안에서 재계산한다.
+            previous = buys
 
     def retry_ready(self):
         try:
@@ -326,13 +361,15 @@ class _Run:
         return self.retry_ready() and count < self.settings["max_daily_orders"]
 
     def submit(self, plan):
-        if plan["quantity"] == 0:
+        if plan["quantity"] == 0 or plan["ticker"] in self.nav_deferred_tickers:
             return
         # 실제 요청 바로 전에 시간·잔고·현재가·누적 주문 건수·STOP을 다시 확인한다.
         _check_window(self.settings, self.now(), self.day)
         account = self.account(ticker=plan["ticker"] if plan["side"] == "buy" else None)
         if self.gate([plan], account, fresh=True):
             raise StopRun("ORDER_GATE_BLOCKED", "failed")
+        if plan["ticker"] in self.nav_deferred_tickers:
+            return  # 전송 직전에 괴리율이 한도를 벗어난 종목만 보류한다.
         _check_window(self.settings, self.now(), self.day)
         if os.path.lexists(self.stop_path):
             with db.transaction(self.connection):
@@ -459,8 +496,16 @@ class _Run:
             self.save_plans(plans)
         if mode == "plan" or duplicates:
             blocked = self.gate(plans, before, duplicates)
-            self.notifier.send("plan", f"계획 {len(plans)}건 저장 (주문 전송 없음)")
-            if blocked or duplicates or os.path.lexists(self.stop_path):
+            if mode == "plan" and not blocked and not duplicates and any(
+                p["side"] == "buy" and p["ticker"] in self.nav_deferred_tickers for p in plans
+            ):
+                buys, blocked = self.recalculate_buys(plans, before, plan_only=True)
+                plans = [p for p in plans if p["side"] == "sell"] + buys
+            count = self.connection.execute("SELECT count(*) FROM order_plans WHERE run_id=?", (self.run_id,)).fetchone()[0]
+            self.notifier.send("plan", f"계획 {count}건 저장 (주문 전송 없음)")
+            all_deferred = bool(self.nav_deferred_tickers) and not any(
+                p["quantity"] > 0 and p["ticker"] not in self.nav_deferred_tickers for p in plans)
+            if blocked or duplicates or all_deferred or os.path.lexists(self.stop_path):
                 raise StopRun("PLAN_GATE_BLOCKED")
             return  # plan 모드에서는 place, track, reconcile을 호출하지 않는다.
 
@@ -473,15 +518,8 @@ class _Run:
                 self.submit(plan)
             # 매도가 끝난 실제 잔고·주문 가능 금액으로 매수 계획을 다시 받는다.
             updated = self.account(snapshot=True)
-            buys, duplicates = _plans(self.services.order_plans(self.targets, self.market, updated, self.settings, side="buy"))
-            if any(plan["side"] != "buy" for plan in buys):
-                raise StopRun("BUY_PLAN_INVALID", "failed")
-            tickers = {p["ticker"] for p in buys}
-            # 새 계산에서 제외된 매수 계획은 수량 0으로 갱신하고 요청하지 않는다.
-            buys.extend({**p, "quantity": 0} for p in plans if p["side"] == "buy" and p["ticker"] not in tickers)
-            with db.transaction(self.connection):
-                self.save_plans(buys)
-            if self.gate(buys, updated, duplicates) or duplicates:
+            buys, blocked = self.recalculate_buys(plans, updated)
+            if blocked:
                 raise StopRun("BUY_GATE_BLOCKED", "failed")
             for plan in buys:
                 self.submit(plan)
@@ -498,6 +536,8 @@ class _Run:
                         # 원래 실패 사유는 유지하고 다음 실행에서 잔고 대조를 복원한다.
                         logging.warning("중단된 실행의 잔고 대조 실패: %s", type(error).__name__)
             raise
+        if self.nav_deferred_tickers and not db.run_has_order_requests(self.connection, self.run_id):
+            raise StopRun("PLAN_GATE_BLOCKED")  # 전송할 주문이 모두 보류되면 거래 성공으로 기록하지 않는다.
         self.reconcile(before)
 
 
@@ -605,7 +645,7 @@ class OfflinePlan:
         return self.payload["account"]
 
     def order_plans(self, targets, market, account, settings, *, side=None):
-        return self.payload["plans"]
+        return [row for row in self.payload["plans"] if side is None or row["side"] == side]
 
 
 def main(argv=None, *, services=None):
