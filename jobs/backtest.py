@@ -1,6 +1,10 @@
 """전략 백테스트. 프로젝트 폴더에서 uv run python jobs/backtest.py 로 실행."""
 import argparse
+import csv
 import re
+import shutil
+import tempfile
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -59,6 +63,79 @@ def read_settings(path):
     return settings
 
 
+def read_targets(path):
+    """pandas가 중복 열에 .1 등을 붙이기 전에 실제 헤더를 검사한다."""
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        header = next((row for row in reader if row and (len(row) > 1 or row[0].strip())), [])
+        if not header:
+            raise ValueError("목표표에 열 제목이 없습니다")
+        counts = Counter(name.strip() for name in header)
+        duplicates = [name for name, count in counts.items() if count > 1]
+        if duplicates:
+            raise ValueError(f"목표표 중복 열: {', '.join(duplicates)}")
+        stream.seek(0)
+        return pd.read_csv(stream, dtype={"ticker": str})
+
+
+def _publish(output, stage, names):
+    """단일 실행 기준으로 교체 실패 시 변경한 파일만 되돌린다."""
+    backup = stage / "previous"
+    backup.mkdir()
+    changed = []
+    for name in names:
+        dest = output / name
+        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+            raise OSError(f"일반 파일이 아닌 출력 경로: {dest}")
+        if dest.exists():
+            shutil.copy2(dest, backup / name)
+    try:
+        for name in names:
+            source = stage / name
+            if source.exists():
+                source.replace(output / name)
+            else:  # 이번 실행에서 생성하지 않은 이전 exposure.csv
+                (output / name).unlink()
+            changed.append(name)
+    except OSError as error:
+        failed = []
+        for name in reversed(changed):
+            try:
+                if (backup / name).exists():
+                    (backup / name).replace(output / name)
+                else:
+                    (output / name).unlink(missing_ok=True)
+            except OSError:
+                failed.append(name)
+        if failed:
+            # 복원 실패 시 임시 폴더 정리로 백업까지 사라지지 않게 한다.
+            recovery = output / (stage.name + "-recovery")
+            backup.rename(recovery)
+            raise OSError(f"결과 복구 실패 {failed}, 백업: {recovery}") from error
+        raise
+
+
+def save_results(output, targets, daily, metrics, exposure):
+    """모든 CSV 작성에 성공한 뒤에만 기존 파일을 교체한다."""
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output, prefix=".backtest-") as tmp:
+        stage = Path(tmp)
+        names = ["targets.csv", "daily.csv", "metrics.csv"]
+        targets.to_csv(stage / "targets.csv", index=False)
+        daily.to_csv(stage / "daily.csv", float_format="%.8f")
+        metrics.to_csv(stage / "metrics.csv")
+        previous = output / "exposure.csv"
+        if exposure:
+            pd.DataFrame(exposure, columns=["execution_date", "target_megacap_weight"]).to_csv(
+                stage / previous.name, index=False)
+            names.append(previous.name)
+        elif previous.is_file() and not previous.is_symlink():
+            with previous.open("rb") as stream:
+                if stream.readline().removeprefix(b"\xef\xbb\xbf").strip() == b"execution_date,target_megacap_weight":
+                    names.append(previous.name)
+        _publish(output, stage, names)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--settings", type=Path, help="리밸런싱과 공유할 YAML 설정 (기본 config/settings.yaml)")
@@ -73,6 +150,10 @@ def main(argv=None):
     parser.add_argument("--fee", type=float)
     parser.add_argument("--output", type=Path, default=Path("output/week2"))
     args = parser.parse_args(argv)
+    if args.targets is not None and args.strategy != "targets":
+        parser.error("--targets를 쓰려면 --strategy targets를 함께 지정하세요")
+    if args.strategy == "targets" and args.targets is None:
+        parser.error("--strategy targets에는 --targets가 필요합니다")
     path = args.settings or DEFAULT_SETTINGS
     try:
         settings = read_settings(path)
@@ -119,9 +200,10 @@ def main(argv=None):
     except (OSError, ValueError, TypeError, KeyError) as error:
         parser.error(str(error))
     if args.strategy == "targets":
-        if not args.targets:
-            parser.error("--strategy targets에는 --targets가 필요합니다")
-        rows = pd.read_csv(args.targets, dtype={"ticker": str})
+        try:
+            rows = read_targets(args.targets)
+        except (OSError, csv.Error, ValueError) as error:
+            parser.error(f"{args.targets}: {error}")
     else:
         name = strategy.get("name", args.strategy or "momentum")
         params = strategy.get("params", {})
@@ -154,20 +236,8 @@ def main(argv=None):
             exposure.append((day, weights.dot(info.megacap_weight)))
     daily = run_backtest(prices.loc[sessions], targets, args.capital, args.fee)
     daily["benchmark_close"] = benchmark
-    args.output.mkdir(parents=True, exist_ok=True)
-    if exposure:
-        pd.DataFrame(exposure, columns=["execution_date", "target_megacap_weight"]).to_csv(
-            args.output / "exposure.csv", index=False)
-    targets.to_csv(args.output / "targets.csv", index=False)
-    daily.to_csv(args.output / "daily.csv", float_format="%.8f")
-    summarize(daily, prices.loc[sessions], args.capital).to_csv(args.output / "metrics.csv")
-    # 출력 폴더를 재사용해도 이전 실행의 선택 결과가 남지 않게 한다.
-    previous = args.output / "exposure.csv"
-    if not exposure and previous.is_file():
-        with previous.open(encoding="utf-8-sig") as stream:
-            generated = stream.readline().strip() == "execution_date,target_megacap_weight"
-        if generated:
-            previous.unlink()
+    metrics = summarize(daily, prices.loc[sessions], args.capital)
+    save_results(args.output, targets, daily, metrics, exposure)
     print(f"{len(daily)} sessions, {targets.execution_date.nunique()} rebalances")
     print(f"final equity {daily.equity.iloc[-1]:,.4f} KRW, return {daily.equity.iloc[-1] / args.capital - 1:.4%}, fees {daily.fee.sum():,.4f} KRW")
     print(args.output.resolve())
