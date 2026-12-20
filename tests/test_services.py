@@ -1,6 +1,7 @@
 """연결 테스트: 시세 → momentum → 잔고 → 주문 계획 → 점검 → 주문 → 체결 → 대조를 실제 모듈로 끝까지 잇는다.
 
 대역은 바깥과 닿는 두 곳뿐이다: KIS(KisDouble)와 시세 내려받기(raw_bars, examples/week2/prices.csv 사용).
+기본 체결 정책은 운용에서 쓰는 IOC지정가(IOC)다. 정정·취소 요청이 나가는 시험만 execution=BEST(최유리지정가, 3분 대기, 정정 3회)로 돌린다.
 3주차에는 정정 체결 합산, 최유리지정가, 첫 주문 iNAV 검사와 마감 시각을 함께 검증한다.
 맨 아래는 IOC지정가(ioc_limit): 단가 계산, 한 번 내고 끝나는 흐름, 일부 체결, 현금 여유.
 """
@@ -31,6 +32,14 @@ CLOSES = pd.read_csv(ROOT / "examples/week2/prices.csv", dtype={"ticker": str}, 
 MONDAY = datetime(2026, 10, 26, 15, 0, tzinfo=services_module.KST)
 LOSER, WINNERS = "091160", ("102970", "117700")
 SETTINGS = yaml.safe_load((ROOT / "tests/fixtures/momentum_mock.yaml").read_text(encoding="utf-8"))
+# 시험용 설정 파일은 모의 계좌에서도 쓰므로 최유리지정가(BEST)로 남아 있다. 테스트의 기본은 운용 정책인 IOC지정가다
+BEST = SETTINGS["execution"]
+IOC = {"order_type": "ioc_limit", "limit_band": 0.01, "on_unfilled": "cancel", "max_retries": 0}
+
+
+def cash_to_buy(amount):
+    """IOC지정가는 주문 단가(+1%)만큼 현금을 남긴다. amount어치를 사려면 그만큼 더 있어야 한다."""
+    return amount * 101 // 100 + 1
 
 
 def raw_bars(query):
@@ -126,10 +135,10 @@ def flow(tmp_path, monkeypatch):
     monkeypatch.setattr(services_module, "HISTORY_DAYS", 55)  # 예시 시세가 9/1부터 있다
     monkeypatch.setattr(FdrFetcher, "extract_data", staticmethod(raw_bars))
 
-    def run(mode="trade", *, start=MONDAY, execution=None, weights=None, plans=None, broker=None, **kis):
+    def run(mode="trade", *, start=MONDAY, execution=IOC, weights=None, plans=None, broker=None, **kis):
         now = [start]
         clock, alerts = lambda: now[0], []
-        settings = {**SETTINGS, "execution": {**SETTINGS["execution"], **(execution or {})}}
+        settings = {**SETTINGS, "execution": {**BEST, **execution}}  # execution은 시험용 설정 파일 위에 덮어쓴다
         broker = broker or KisDouble(clock, **kis)  # 앞 실행의 broker를 주면 같은 계좌에서 다시 시작한 것이 된다
         broker.clock = clock
         services = KisServices("demo", settings, broker=broker, clock=clock,
@@ -177,7 +186,7 @@ def test_trade_sells_then_buys_and_reconciles(flow):
     filled = run.query("SELECT p.ticker, sum(f.quantity) FROM fills f JOIN orders o ON o.id=f.order_id "
                        "JOIN order_plans p USING(plan_id) WHERE p.side='buy' GROUP BY p.ticker")
     assert dict(filled) == {t: q for t, q in run.broker.held.items() if q}
-    assert run.broker.cash >= 0 and set(run.broker.order_types) == {"best_limit"}
+    assert run.broker.cash >= 0 and set(run.broker.order_types) == {"ioc_limit"}
     assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
 
 
@@ -252,14 +261,14 @@ def test_order_that_appears_late_is_cancelled_by_settle(flow, monkeypatch):
     with monkeypatch.context() as hidden:
         broken("place", LOST, accepted=True)(hidden)
         hidden.setattr(KisDouble, "find_orders", lambda self, ticker, side, day: [])
-        run = flow(fill=lambda n, qty: 0)
+        run = flow(execution=BEST, fill=lambda n, qty: 0)
     assert run.reason == "ORDER_UNKNOWN" and run.broker.open_qty() > 0
     assert flow("settle", broker=run.broker, start=MONDAY + timedelta(minutes=3)).status == "ok"
     assert run.broker.open_qty() == 0
 
 
 def test_unfilled_order_is_cancelled_at_order_window_end(flow):
-    run = flow(start=MONDAY.replace(minute=5), fill=lambda n, qty: 0)
+    run = flow(execution=BEST, start=MONDAY.replace(minute=5), fill=lambda n, qty: 0)
     assert (run.status, run.reason) == ("failed", "OUTSIDE_ORDER_WINDOW")
     assert run.query("SELECT kind FROM orders ORDER BY id") == [("new",), ("revise",), ("cancel",)]
     assert run.elapsed <= timedelta(minutes=5, seconds=10)
@@ -286,7 +295,7 @@ def test_revise_is_checked_again_right_before_sending(flow, monkeypatch, tmp_pat
     monkeypatch.setattr(KisDouble, "quote", slow_quote)
     monkeypatch.setattr(KisServices, "track", track_with_sleep)
     monkeypatch.setitem(SETTINGS, "max_daily_orders", limit)
-    run = flow(start=start, fill=lambda n, qty: 0)
+    run = flow(execution=BEST, start=start, fill=lambda n, qty: 0)
     assert [kind for (kind,) in run.query("SELECT kind FROM orders ORDER BY id")] == kinds
     # 잔량 취소를 확정한 뒤 다음 종목을 검사하므로 중단 이유는 그때의 STOP/한도/마감이다.
     assert (run.status, run.reason) == ("failed", reason) and run.broker.open_qty() == 0
@@ -295,7 +304,7 @@ def test_revise_is_checked_again_right_before_sending(flow, monkeypatch, tmp_pat
 def test_blank_remaining_quantity_is_not_taken_as_finished(flow, monkeypatch):
     real = KisDouble.fills
     monkeypatch.setattr(KisDouble, "fills", lambda self, no: {**real(self, no), "remaining_qty": 0})  # 공란은 0으로 읽힌다
-    run = flow(fill=lambda n, qty: 0)
+    run = flow(execution=BEST, fill=lambda n, qty: 0)
     # 잔량 0만으로는 완료하지 않고 실제 취소를 확인한 뒤 다음 종목으로 이동한다.
     assert run.status == "ok" and run.broker.open_qty() == 0
     assert run.query("SELECT kind FROM orders ORDER BY id") == [("new",), ("cancel",), ("new",), ("cancel",)]
@@ -306,7 +315,7 @@ def test_order_rejected_by_the_exchange_is_finished(flow, monkeypatch):
 
     def rejected(self, no):
         order = self.orders[no]
-        order.update(remaining_qty=0, rejected_qty=order["qty"])
+        order.update(remaining_qty=0, cancelled_qty=0, rejected_qty=order["qty"])
         return real(self, no)
 
     monkeypatch.setattr(KisDouble, "fills", rejected)
@@ -328,12 +337,13 @@ def test_one_failed_fill_query_does_not_stop_the_run(flow, monkeypatch):
     assert flow().status == "ok" and failed
 
 
-def test_unfilled_order_is_cancelled_even_if_fill_queries_keep_failing(flow, monkeypatch):
+@pytest.mark.parametrize("execution", [IOC, BEST], ids=["ioc_limit", "best_limit"])
+def test_unfilled_order_is_cancelled_even_if_fill_queries_keep_failing(flow, monkeypatch, execution):
     def fail(self, order_no):
         raise KisUnknown("응답 없음")
     monkeypatch.setattr(KisDouble, "fills", fail)
     monkeypatch.setattr(KisDouble, "find_orders", lambda self, ticker, side, day: fail(self, None))
-    run = flow(fill=lambda n, qty: 0)
+    run = flow(execution=execution, fill=lambda n, qty: 0)
     assert run.reason == "ORDER_NOT_FULLY_FILLED" and [o["remaining_qty"] for o in run.broker.orders.values()] == [0]
     assert flow("plan").reason == "UNRESOLVED_ORDERS"  # 취소를 확인하지 못했으므로 사람이 볼 때까지 막는다
 
@@ -379,25 +389,32 @@ def broken_order_alert(monkeypatch):
 LOST, REFUSED, CHANGED = KisUnknown("응답 없음"), KisError("거절"), KeyError("필드 이름")
 
 
-@pytest.mark.parametrize("patch,reason", [
-    (broken("place", LOST, accepted=True), "ORDER_UNKNOWN"),
-    (broken("revise", LOST, accepted=True), "ORDER_NOT_FULLY_FILLED"),
-    (broken("revise", LOST), "ORDER_NOT_FULLY_FILLED"),
-    (broken("cancel", LOST, accepted=True), "ORDER_NOT_FULLY_FILLED"),
-    (broken("cancel", LOST, times=1), "ORDER_NOT_FULLY_FILLED"),
-    (broken("cancel", REFUSED, times=1), "ORDER_NOT_FULLY_FILLED"),
-    (broken("fills", CHANGED), "INTERNAL_ERROR:KeyError"),
-    (zero_amount, "INTERNAL_ERROR:ValueError"),
-    (broken_quote_before_revise, "INTERNAL_ERROR:KeyError"),
-    (broken("revise", CHANGED, accepted=True), "INTERNAL_ERROR:KeyError"),
-    (broken_order_alert, "INTERNAL_ERROR:RuntimeError"),
-    (broken("fills", KeyboardInterrupt()), "INTERRUPTED"),
-], ids=["new-lost", "revise-lost", "revise-not-sent", "cancel-lost", "cancel-not-sent", "cancel-refused", "fills-changed",
-        "zero-amount", "quote-broken", "revise-changed", "alert-broken", "ctrl-c"])
-def test_nothing_is_left_open_however_the_run_stops(flow, monkeypatch, patch, reason):
+FAULTS = {  # 이름: (장애, 중단 사유)
+    "new-lost": (broken("place", LOST, accepted=True), "ORDER_UNKNOWN"),
+    "fills-changed": (broken("fills", CHANGED), "INTERNAL_ERROR:KeyError"),
+    "zero-amount": (zero_amount, "INTERNAL_ERROR:ValueError"),
+    "quote-broken": (broken_quote_before_revise, "INTERNAL_ERROR:KeyError"),
+    "alert-broken": (broken_order_alert, "INTERNAL_ERROR:RuntimeError"),
+    "ctrl-c": (broken("fills", KeyboardInterrupt()), "INTERRUPTED"),
+}
+REVISE_FAULTS = {  # 정정·취소 요청은 최유리지정가에서만 나간다
+    "revise-lost": (broken("revise", LOST, accepted=True), "ORDER_NOT_FULLY_FILLED"),
+    "revise-not-sent": (broken("revise", LOST), "ORDER_NOT_FULLY_FILLED"),
+    "cancel-lost": (broken("cancel", LOST, accepted=True), "ORDER_NOT_FULLY_FILLED"),
+    "cancel-not-sent": (broken("cancel", LOST, times=1), "ORDER_NOT_FULLY_FILLED"),
+    "cancel-refused": (broken("cancel", REFUSED, times=1), "ORDER_NOT_FULLY_FILLED"),
+    "revise-changed": (broken("revise", CHANGED, accepted=True), "INTERNAL_ERROR:KeyError"),
+}
+
+
+@pytest.mark.parametrize("execution,patch,reason", [
+    *(pytest.param(IOC, *fault, id=f"ioc_limit-{name}") for name, fault in FAULTS.items()),
+    *(pytest.param(BEST, *fault, id=f"best_limit-{name}") for name, fault in (FAULTS | REVISE_FAULTS).items()),
+])
+def test_nothing_is_left_open_however_the_run_stops(flow, monkeypatch, execution, patch, reason):
     with monkeypatch.context() as patched:
         patch(patched)
-        run = flow(fill=lambda n, qty: 5 if n == 1 else 0)
+        run = flow(execution=execution, fill=lambda n, qty: 5 if n == 1 else 0)
     assert run.reason == reason and run.alerts[-1] == f"[error] {reason}"
     assert run.broker.orders and run.broker.open_qty() == 0
     assert run.query("SELECT sum(quantity) FROM fills") == [(5,)]  # 정리하면서 체결도 빠짐없이 기록한다
@@ -409,7 +426,7 @@ def test_next_run_is_blocked_when_cleanup_cannot_be_confirmed(flow, monkeypatch,
     with monkeypatch.context() as patched:
         broken("cancel", REFUSED)(patched)
         broken(name, REFUSED)(patched)
-        run = flow(fill=lambda n, qty: 0)
+        run = flow(execution=BEST, fill=lambda n, qty: 0)
         assert run.broker.open_qty() > 0 and not any("정리 완료" in alert for alert in run.alerts)
         again = flow("settle", broker=run.broker)
         assert (again.status, again.reason) == ("failed", "UNRESOLVED_ORDERS")
@@ -425,7 +442,7 @@ def test_order_is_cancelled_even_if_db_cannot_be_written(flow, monkeypatch):
     with monkeypatch.context() as patched:
         patched.setattr(rebalance.db, "record_fill", locked)
         patched.setattr(rebalance.db, "record_order_request", locked)
-        run = flow(fill=lambda n, qty: 5)
+        run = flow(execution=BEST, fill=lambda n, qty: 5)
     assert run.reason == "INTERNAL_ERROR:OperationalError" and run.broker.open_qty() == 0
     assert flow("settle", broker=run.broker).status == "ok" and run.query("SELECT sum(quantity) FROM fills") == [(5,)]
     assert run.query("SELECT kind, status, order_no FROM orders") == [  # 기록 없이 보낸 취소도 KIS 목록을 보고 채운다
@@ -438,7 +455,7 @@ def test_stop_inside_a_transaction_still_records_the_cancel(flow, monkeypatch):
         raise KeyboardInterrupt
     with monkeypatch.context() as patched:
         patched.setattr("khuda_quant.kis.services.fill_tracker._track", stop)
-        run = flow(fill=lambda n, qty: 5)
+        run = flow(execution=BEST, fill=lambda n, qty: 5)
     assert run.query("SELECT status, skip_reason FROM runs") == [("failed", "INTERRUPTED")]
     assert run.query("SELECT kind, status FROM orders ORDER BY id") == [("new", "accepted"), ("cancel", "accepted")]
 
@@ -446,7 +463,7 @@ def test_stop_inside_a_transaction_still_records_the_cancel(flow, monkeypatch):
 def test_interrupted_revise_is_not_recorded_as_the_cancel_that_replaced_it(flow, monkeypatch):
     with monkeypatch.context() as patched:
         broken("revise", KeyboardInterrupt())(patched)
-        run = flow(fill=lambda n, qty: 5)
+        run = flow(execution=BEST, fill=lambda n, qty: 5)
     assert run.reason == "INTERRUPTED" and run.broker.open_qty() == 0
     assert run.query("SELECT kind, status, order_no FROM orders ORDER BY id") == [
         ("new", "accepted", "N1"), ("revise", "rejected", None), ("cancel", "accepted", "N1-C")]
@@ -472,14 +489,16 @@ def test_failure_is_alerted_even_if_run_cannot_be_recorded(flow, monkeypatch):
     assert alerts[-1] == ("error", "ORDER_REJECTED")
 
 
-@pytest.fixture
-def killed(flow, monkeypatch):
-    """정리할 틈 없이 죽은 실행(kill -9, 정전): 일부 체결된 주문이 열린 채 남는다."""
+@pytest.fixture(params=[IOC, BEST], ids=["ioc_limit", "best_limit"])
+def killed(flow, monkeypatch, request):
+    """정리할 틈 없이 죽은 실행(kill -9, 정전): 일부 체결된 주문의 기록이 끝나지 않은 채 남는다."""
     with monkeypatch.context() as patched:
         patched.setattr(KisServices, "settle", lambda self, connection, cancel: None)
         patched.setattr("khuda_quant.kis.services.fill_tracker.track", broken_track)
-        run = flow(fill=lambda n, qty: 5)
-    assert run.broker.open_qty() > 0
+        run = flow(execution=request.param, fill=lambda n, qty: 5)
+    # 최유리지정가는 잔량이 KIS에 열려 있고, IOC지정가는 잔량이 이미 취소돼 기록만 남는다
+    assert (run.broker.open_qty() > 0) == (request.param is BEST)
+    run.execution = request.param
     return run
 
 
@@ -488,21 +507,26 @@ def broken_track(*args, **kwargs):
 
 
 def test_settle_mode_cleans_up_after_order_window(flow, killed):
-    run = flow("settle", start=MONDAY.replace(minute=12), broker=killed.broker)
+    run = flow("settle", start=MONDAY.replace(minute=12), broker=killed.broker, execution=killed.execution)
     assert run.status == "ok" and run.alerts == ["[order] 미완료 주문 정리 완료 (KIS에 남은 수량 없음)"]
     assert killed.broker.open_qty() == 0 and len(killed.broker.orders) == 1  # 새 주문은 내지 않는다
     assert killed.query("SELECT sum(quantity) FROM fills") == [(5,)]
     assert killed.query("SELECT status FROM reconciliations") == [("resolved",)]
-    assert flow("settle", broker=killed.broker).alerts == []  # 정리할 것이 없으면 조용히 끝난다
+    assert flow("settle", broker=killed.broker, execution=killed.execution).alerts == []  # 정리할 것이 없으면 조용히 끝난다
 
 
 def test_plan_mode_never_cancels(flow, killed):
-    assert flow("plan", broker=killed.broker).reason == "UNRESOLVED_ORDERS"
-    assert killed.broker.open_qty() > 0 and not killed.broker.cancels
+    left = killed.broker.open_qty()
+    run = flow("plan", broker=killed.broker, execution=killed.execution)
+    # 잔량이 열려 있으면 조회만 하는 plan은 취소하지 못해 멈춘다.
+    # IOC지정가는 잔량이 없어 체결만 복원하고, 같은 날 주문한 종목이라 새 계획이 막힌다
+    assert run.reason == ("UNRESOLVED_ORDERS" if left else "PLAN_GATE_BLOCKED")
+    assert killed.broker.open_qty() == left and not killed.broker.cancels
+    assert left or run.query("SELECT sum(quantity) FROM fills") == [(5,)]
 
 
 def test_trade_cleans_up_first(flow, killed):
-    run = flow(broker=killed.broker)
+    run = flow(broker=killed.broker, execution=killed.execution)
     assert killed.broker.open_qty() == 0
     assert "[order] 이전 주문·체결 복원 및 잔고 대조 완료" in run.alerts
 
@@ -605,7 +629,7 @@ def test_live_orders_are_not_touched_without_confirmation(mode, capsys):
 # --- 3주차 운영 회귀 테스트
 
 def test_fill_completed_by_revise_continues(flow):
-    run = flow(fill=lambda n, qty: qty // 2 if n == 1 else qty)
+    run = flow(execution=BEST, fill=lambda n, qty: qty // 2 if n == 1 else qty)
     assert run.status == "ok"
     assert ("revise", "accepted") in run.query("SELECT kind,status FROM orders")
     assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
@@ -674,19 +698,19 @@ def test_nav_gap_defers_only_the_affected_buy(flow, monkeypatch, mode, gap, defe
         assert set(order["ticker"] for order in run.broker.orders.values()) == {allowed}
         assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
         price = run.broker._price(allowed)
-        assert run.broker.held[allowed] <= (800_000 + price - 1) // price
+        assert run.broker.held[allowed] == 800_000 // price  # 목표 80만원을 내림한 수량까지만 산다
     else:
         assert not run.broker.orders
 
 
 def test_nav_gap_sell_leaves_position_and_buys_use_actual_cash(flow, monkeypatch):
     nav_gaps_for(monkeypatch, {LOSER: 0.006})
-    cash = 3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), WINNERS[0]]) + 2 * int(
+    spend = 3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), WINNERS[0]]) + 2 * int(
         CLOSES.loc[pd.Timestamp(MONDAY.date()), WINNERS[1]])
-    run = flow(held={LOSER: 10}, cash=cash)
+    run = flow(held={LOSER: 10}, cash=cash_to_buy(spend))
     assert run.status == "ok", run.reason
     assert run.broker.held == {LOSER: 10, WINNERS[0]: 3, WINNERS[1]: 2}
-    assert run.broker.cash == 0
+    assert run.broker.cash == cash_to_buy(spend) - spend
     assert gate_results(run)[LOSER] == ["NAV_GAP_LIMIT"]
     assert all(order["side"] == "buy" for order in run.broker.orders.values())
     assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
@@ -697,10 +721,11 @@ def test_nav_deferred_buy_does_not_reserve_other_symbols_cash(flow, monkeypatch,
     first, second = WINNERS
     nav_gaps_for(monkeypatch, {LOSER: 0.006, first: -0.006})
     # 처음 계산은 첫 후보의 3주에만 현금을 배정한다. 보류 뒤 두 번째 후보에게 실제 현금을 배정한다.
-    cash = 3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), first])
+    spend = 3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), first])
+    cash = cash_to_buy(spend)
     run = flow(mode, held={LOSER: 10}, cash=cash)
     assert run.status == "ok", run.reason
-    quantity = cash // run.broker._price(second)
+    quantity = spend // run.broker._price(second)
     assert run.query(f"SELECT quantity,status FROM order_plans WHERE ticker='{second}'") == [
         (quantity, "done" if mode == "trade" else "planned")]
     assert run.query(f"SELECT quantity,status FROM order_plans WHERE ticker='{first}'") == [(3, "blocked")]
@@ -716,7 +741,7 @@ def test_nav_deferred_buy_does_not_reserve_other_symbols_cash(flow, monkeypatch,
 def test_zero_quantity_buy_is_nav_checked_when_cash_becomes_available(flow, monkeypatch):
     first, second = WINNERS
     nav_gaps_for(monkeypatch, {second: 0.006})
-    cash = 3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), first])
+    cash = cash_to_buy(3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), first]))
     run = flow(held={LOSER: 10}, cash=cash)
     assert run.status == "ok", run.reason
     [(quantity, status)] = run.query(f"SELECT quantity,status FROM order_plans WHERE ticker='{second}'")
@@ -736,7 +761,7 @@ def test_recalculated_buy_with_unknown_tradability_still_blocks(flow, monkeypatc
         return result
 
     monkeypatch.setattr(KisDouble, "quote", quote)
-    cash = 3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), first])
+    cash = cash_to_buy(3 * int(CLOSES.loc[pd.Timestamp(MONDAY.date()), first]))
     run = flow(held={LOSER: 10}, cash=cash)
     assert run.reason == "BUY_GATE_BLOCKED", run.reason
     assert {order["ticker"] for order in run.broker.orders.values()} == {LOSER}
@@ -811,7 +836,7 @@ def test_all_fresh_nav_deferrals_without_orders_are_skipped(flow, monkeypatch):
 def test_nav_gap_before_revise_cancels_remainder_and_continues(flow, monkeypatch):
     # 계획·최초 주문까지는 정상 시세. 첫 주문의 정정 직전부터 괴리율을 초과한다.
     nav_gaps_for(monkeypatch, {WINNERS[0]: 0.006}, after=2)
-    run = flow(fill=lambda n, qty: qty // 2 if n == 1 else qty)
+    run = flow(execution=BEST, fill=lambda n, qty: qty // 2 if n == 1 else qty)
     assert run.status == "ok", run.reason
     assert run.query("SELECT kind FROM orders ORDER BY id") == [("new",), ("cancel",), ("new",)]
     assert {order["ticker"] for order in run.broker.orders.values()} == set(WINNERS)
@@ -828,7 +853,6 @@ def test_cancelled_buy_continues_to_next_symbol_before_deadline(flow):
 
 
 # --- IOC지정가: 현재가 ± limit_band 단가로 한 번만 내고, 체결되지 않은 수량은 거래소가 바로 취소한다 ---
-IOC = {"order_type": "ioc_limit", "limit_band": 0.01, "on_unfilled": "cancel", "max_retries": 0}
 
 
 @pytest.mark.parametrize("side,price,expected", [
