@@ -259,7 +259,7 @@ def test_three_equal_weights_floor_and_keep_cash(flow, monkeypatch):
 
 @pytest.mark.parametrize("available, expected", [(0, 0), (1, 1), (39, 39)])
 def test_real_exit_still_sells_up_to_available_quantity(available, expected):
-    # 종목 편출로 목표가 0이 되면 잔여금으로 산 한 주까지 매도할 수 있다.
+    # 종목 편출로 목표가 0이 되면 매도 가능 수량까지 전부 매도한다.
     rows = plan_orders("exit", {A: 0}, {A: 39}, {A: 15500}, 2_000_000,
                        1_395_500, sellable={A: available})
     assert all(row[3] == "sell" for row in rows)

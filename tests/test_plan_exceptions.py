@@ -3,12 +3,13 @@
 import pytest
 
 from khuda_quant.execution.order_planner import plan_orders
+from khuda_quant.kis.kis_broker import ioc_limit_price
 
 # pytest가 tests를 패키지로 읽는 경우와 일반 폴더로 읽는 경우를 모두 지원한다.
 if __package__:
-    from .test_services import CLOSES, LOSER, MONDAY, WINNERS, flow, gate_results
+    from .test_services import CLOSES, IOC, LOSER, MONDAY, WINNERS, cash_to_buy, flow, gate_results
 else:
-    from test_services import CLOSES, LOSER, MONDAY, WINNERS, flow, gate_results
+    from test_services import CLOSES, IOC, LOSER, MONDAY, WINNERS, cash_to_buy, flow, gate_results
 
 
 A, B = WINNERS
@@ -19,8 +20,10 @@ WEIGHTS = {LOSER: 0, **{t: price / sum(PRICES.values()) for t, price in PRICES.i
 
 
 def buy_each(quantity):
-    return [{"ticker": t, "side": "buy", "quantity": quantity, "limit_price": None}
-            for t in WINNERS]
+    # 기본 정책이 IOC지정가라 계획마다 주문 단가(현재가 +1%)가 있어야 한다.
+    return [{"ticker": t, "side": "buy", "quantity": quantity, "limit_price": ioc_limit_price(
+        "buy", {"price": price, "lower_limit": 1, "upper_limit": 2 * price}, IOC["limit_band"])}
+            for t, price in PRICES.items()]
 
 
 @pytest.mark.parametrize("mode", ["plan", "trade"])
@@ -48,8 +51,8 @@ def test_valid_weights_but_plan_costs_120_percent(flow, mode):
 
 
 def test_exact_budget_passes_plan_check(flow):
-    # 같은 입력에서 계획을 5주씩으로 낮추면 예산에 정확히 맞는다.
-    run = flow("plan", weights=WEIGHTS, cash=CASH, plans=buy_each(5))
+    # 같은 입력에서 계획을 5주씩으로 낮추면 예산에 맞는다. 현금은 주문 단가(+1%) 기준으로 따지므로 그만큼 더 둔다.
+    run = flow("plan", weights=WEIGHTS, cash=cash_to_buy(CASH), plans=buy_each(5))
     assert run.status == "ok", run.reason
     assert gate_results(run) == {A: [], B: []}
     assert not run.broker.orders
