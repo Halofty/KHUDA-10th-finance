@@ -1,8 +1,9 @@
 """거래일 계산과 systemd ExecCondition의 실행 조건·건너뜀 기록을 담당한다.
 
 python -m khuda_quant.market_day rebalance|daily: 0=실행, 1=건너뜀, 255=설정 오류.
-KST 거래일과 리밸런싱 시간대를 확인한 뒤 KIS 개장일을 조회한다.
-성공한 조회 결과는 계좌별 SQLite에 날짜당 한 번 보존하며, 실패·불일치 시 건너뜀을 기록한다.
+KST 거래일과 리밸런싱 시간대를 확인하고, 실전 환경에서는 KIS 개장일도 조회한다.
+실전 조회 결과는 계좌별 SQLite에 날짜당 한 번 보존하며, 실패·불일치 시 건너뜀을 기록한다.
+모의 환경의 KIS 개장일 API는 지원되지 않으므로 확인된 휴장일 파일을 사용한다.
 리밸런싱은 현재 전략과 일일 점검이 사용하는 그 주 첫 거래일에 실행한다.
 """
 
@@ -119,7 +120,7 @@ def parse_order_window(value) -> tuple[time, time]:
 
 
 def check_execution(job, now, settings, connection, holiday_check, holiday_lock_path, *,
-                    calendar_path=DEFAULT_CALENDAR_PATH, stop_path=ROOT / "STOP"):
+                    calendar_path=DEFAULT_CALENDAR_PATH, stop_path=ROOT / "STOP", require_kis_check=True):
     """예약 작업의 실행 가능 여부와 SQLite에 남길 이유 코드를 반환한다."""
     day = now.date()
     try:
@@ -140,6 +141,11 @@ def check_execution(job, now, settings, connection, holiday_check, holiday_lock_
             return 255, "ORDER_WINDOW_UNSET"
         if not start <= now.time() < end:
             return 1, "OUTSIDE_ORDER_WINDOW"
+
+    # 모의 계좌는 개장일 조회를 지원하지 않는다. 달력·시간·STOP을 검증한 결과만 사용한다.
+    # 실제 KIS로 확인하지 않은 개장 여부를 market_day_checks에 저장하지 않는다.
+    if not require_kis_check:
+        return 0, None
 
     # 두 timer나 수동 점검이 겹쳐도 KIS에는 성공한 날짜의 조회를 반복하지 않는다.
     with execution_lock(holiday_lock_path) as acquired:
@@ -196,7 +202,8 @@ def main(argv=None, *, clock=lambda: datetime.now(KST), holiday_check=None, noti
         else:
             code, reason = check_execution(args.job, now, settings, connection, holiday_check,
                                            db_path.with_suffix(db_path.suffix + ".holiday.lock"),
-                                           calendar_path=args.calendar, stop_path=args.stop_path)
+                                           calendar_path=args.calendar, stop_path=args.stop_path,
+                                           require_kis_check=args.env == "live")
         if reason is not None:
             with db.transaction(connection):
                 run_id = uuid4().hex
