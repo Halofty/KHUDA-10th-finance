@@ -24,6 +24,11 @@ class FetchResult:
 
 
 class FdrFetcher:                     #시세수집에 필요한 함수들 모아놓은 클래스
+    @staticmethod
+    def etf_listing() -> pd.DataFrame:
+        listing = fdr.StockListing("ETF/KR")
+        return listing.loc[:, ["Symbol", "Name"]].rename(columns={"Symbol": "ticker", "Name": "name"})
+
     def fetch(self, ticker: str, start: str, end: str) -> FetchResult:
         query = self.transform_query(ticker, start, end)      #조회조건정리, query에 담기
         raw = self.extract_data(query)               #정리된 조건으로 시세 가져와 raw에

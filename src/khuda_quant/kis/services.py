@@ -21,6 +21,7 @@
 import logging
 import time as time_module
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal
 from functools import cached_property
@@ -37,7 +38,7 @@ from khuda_quant.execution.risk_gate import valid_ticker
 from khuda_quant.kis.client import KisError, KisUnknown
 from khuda_quant.kis.kis_broker import ORD_DVSN, KisBroker, ioc_limit_price
 from khuda_quant.market_day import is_trading_day, parse_order_window
-from khuda_quant.strategy.core import load_strategy
+from khuda_quant.strategy.core import TARGET_COLUMNS, load_strategy, targets_from_weights
 from khuda_quant.strategy.universe import configured_candidates_path, read_candidates
 
 KST = ZoneInfo("Asia/Seoul")
@@ -102,8 +103,18 @@ class KisServices:
         candidates = market.get("candidates")
         if candidates is None and strategy.get("candidates_file") is not None:
             candidates = read_candidates(configured_candidates_path(strategy["candidates_file"]))
-        return load_strategy(strategy["name"])(market["prices"], sessions,
-                                               candidates=candidates, **params)
+        targets = load_strategy(strategy["name"])(market["prices"], sessions, candidates=candidates, **params)
+        if isinstance(targets, Mapping):
+            try:
+                return targets_from_weights(
+                    targets, tickers=self.tickers, as_of=market["prices"].index.max().date(),
+                    execution_date=execution_date, strategy_version=strategy.get("version"),
+                    read_listing=FdrFetcher.etf_listing,
+                )
+            except ValueError as error:
+                logging.warning("전략 dict 목표 비중 변환 실패: %s", error)
+                return pd.DataFrame(columns=TARGET_COLUMNS)  # 기존 _targets에서 빈 목표를 차단한다.
+        return targets
 
     def account(self, tickers):
         observe = getattr(self.broker, "holdings_observation", None)
