@@ -81,7 +81,10 @@ def parse_positions(holdings: pd.DataFrame) -> dict[str, int]:
     # 잔고 output1 → {종목코드: 보유 수량}. 계좌가 비어 있으면 열도 없는 빈 table
     if holdings.empty:
         return {}
-    qty = holdings.set_index("pdno")["hldg_qty"].astype(int)
+    # 거래 시와 같은 수량 검사를 거친다. 일일 점검에는 평가금액과 매도 가능 수량이 필요 없다.
+    qty = holdings.set_index("pdno")["hldg_qty"].map(
+        lambda value: _required_nonnegative_int(value, "hldg_qty")
+    )
     held = qty[qty > 0]
     if (qty < 0).any() or not held.index.is_unique:
         raise ValueError("잔고에 음수 수량이나 같은 종목이 두 줄 있습니다")
