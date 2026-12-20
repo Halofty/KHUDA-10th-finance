@@ -9,5 +9,5 @@ Type=oneshot
 WorkingDirectory=@PROJECT@
 EnvironmentFile=-@PROJECT@/.env
 ExecCondition="@PROJECT@/.venv/bin/python" -m khuda_quant.market_day rebalance --env paper
-ExecStart="@PROJECT@/.venv/bin/python" -m jobs.rebalance --env paper --mode plan --trigger scheduled
+ExecStart="@PROJECT@/.venv/bin/python" -m jobs.rebalance --env paper --mode trade --trigger scheduled
 TimeoutStopSec=300

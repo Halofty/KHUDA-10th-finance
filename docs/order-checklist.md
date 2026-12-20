@@ -108,7 +108,7 @@ print(broker.fills(order["order_no"]))
 | 6 | 체결 정책 확정값 | `settings.yaml` `execution`: `order_type: ioc_limit`, `limit_band: 0.01`, `fill_wait_sec: 30`, `on_unfilled: cancel`, `max_retries: 0`, `max_nav_gap: 0.005`, `ioc_max_reorders: 3`, `ioc_reorder_interval_sec: 10` (당일 종목별 최초·재주문 포함 최대 4회) | 주문 + 운영 | 코드는 됨. KIS에서 IOC지정가·B19 잔량 재주문 확인 남음 (`flow-check.md` B22). `settings.yaml` 입력 남음 |
 | 7 | 확정 전략·종목과 주문 한도 | `settings.yaml`의 `strategy`, `max_order_krw`, `max_daily_orders` 확정값 입력. 한도는 입금액에 맞춘다 | 전략·백테스트, 운영 | 남음 (`flow-check.md` B6) |
 | 8 | 실전용 DB 파일 분리 | 모의와 다른 `--db` 경로 (한 DB는 한 계좌·환경) | 운영 | 남음 |
-| 9 | timer 시각과 실행 인자 | 지금 `rebalance.timer`는 평일 15:00에 그 주 첫 거래일만 `--env paper --mode plan`을 실행한다. 실전은 `--env live --mode trade --confirm-live` (예약할지 사람이 실행할지는 팀 결정). 모의 계좌는 개장일 조회를 지원하지 않아 예약 실행이 건너뛴다 (B17) | 운영 | 남음 |
+| 9 | timer 시각과 실행 인자 | 지금 `rebalance.timer`는 평일 10:30에 그 주 첫 거래일만 `--env paper --mode trade`를 실행한다 (모의 자동 주문 시험). 실전은 `--env live --mode trade --confirm-live` (예약할지 사람이 실행할지는 팀 결정). 모의 계좌는 개장일 조회를 지원하지 않아 예약 실행이 건너뛴다 (B17) | 운영 | 남음 |
 | 10 | 모의 계좌에서 전체 흐름과 1장 재현 | `flow-check.md` 6장, 이 문서 1-1, 1-2, 1-4 | 주문 + 운영 | 12/21 장중 |
 | 11 | 실전 계획만 실행 (주문 없음) | 확정 설정을 넣은 뒤 12/21 장중에 `--env live --mode plan`으로 실전 잔고·시세로 계획이 나오는지. 휴장일에는 `NON_TRADING_DAY`로 건너뛴다 | 운영 + 주문 | 12/21 장중 |
 | 12 | 긴급 정지 | 프로젝트 폴더에 `STOP` 파일을 만든다. 주문 전이면 멈추고, 체결을 기다리는 중이면 약 10초 안에 남은 수량을 취소한다. 이미 체결된 수량은 그대로다 | 전원 | 대역으로 확인. 12/21 모의에서 한 번 실행 |

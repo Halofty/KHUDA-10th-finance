@@ -6,6 +6,8 @@ from decimal import Decimal
 import json
 from types import SimpleNamespace
 
+import yaml
+
 from jobs import kpi_events, kpi_report
 from khuda_quant.reporting.kpi_report import KST, METRICS, build_report
 from khuda_quant.reporting.notifier import Notifier
@@ -19,9 +21,14 @@ def at(day, hour, minute, second=0):
     return datetime.combine(day, time(hour, minute, second), KST)
 
 
+# 판정 시각은 여기서 고정한다. config/kpi.yaml의 예약 시각이 바뀌어도 아래 시나리오(15시대)가 달라지지 않게
+TIMES = {"order_start": "15:00", "order_end": "15:10", "pre_close_start": "15:16", "pre_close_end": "15:20",
+         "daily_start": "15:40", "signal_due": None}
+
+
 def configuration():
     config = kpi_report.load_config(kpi_report.DEFAULT_CONFIG)
-    config["times"]["signal_due"] = "15:01"
+    config["times"] = {**TIMES, "signal_due": "15:01"}
     config.update(max_quote_age_sec=30, max_alert_delay_sec=60, portfolio_cash_field="dnca_tot_amt")
     return config
 
@@ -196,8 +203,11 @@ def test_daily_slack_report_is_saved_before_post_and_skips_identical_revision(tm
 
     notifier = Notifier({"channel": "slack", "on": ["kpi_report"]},
                         environ={"SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/fake"}, post=post)
+    config = tmp_path / "kpi.yaml"
+    config.write_text(yaml.safe_dump({**yaml.safe_load(kpi_report.DEFAULT_CONFIG.read_text(encoding="utf-8")), "times": TIMES}),
+                      encoding="utf-8")
     for _ in range(2):
-        kpi_report.publish_after_daily(path, "paper", f"{DAY}:daily", notifier, now=at(DAY, 16, 0))
+        kpi_report.publish_after_daily(path, "paper", f"{DAY}:daily", notifier, config_path=config, now=at(DAY, 16, 0))
     assert len(messages) == 1 and f"[kpi_report] {DAY}" in messages[0]
     assert "목표 체결 완료율 100.00%" in messages[0]
     with closing(db.connect(path)) as connection:

@@ -27,7 +27,7 @@
 
 | 단계 | 파일 | 담당 | 구현 | 확인 수준 | 남은 일 |
 | --- | --- | --- | --- | --- | --- |
-| 실행 시점 | `market_day.py`, `deploy/systemd/` | 운영 | 됨 (15:00 모의 plan, 15:16 settle, 15:40 일일 점검, 실패 시 자동 정리). 모의는 2027년 말까지 휴장일 파일로 검증, 실전은 KIS와도 대조 | 단위 | B17·8-1 실제 서버 검증, C1 |
+| 실행 시점 | `market_day.py`, `deploy/systemd/` | 운영 | 됨 (모의 시험용 예약: 10:30 모의 trade, 10:46 settle, 10:48:30 KPI 조회, 11:10 일일 점검, 실패 시 자동 정리. 실전 예약은 없음). 모의는 2027년 말까지 휴장일 파일로 검증, 실전은 KIS와도 대조 | 단위 | B17·8-1 실제 서버 검증, C1 |
 | 시세 수집·검증 | `data/*`, `kis/services.py` | 데이터, 주문 | 됨 | 연결 (실제 시세도 확인) | |
 | 전략 | `strategy/momentum.py`, `strategy/core.py` | 전략·백테스트, 운영 | 시험용 전략. 등록 전략의 종목명·코드별 비중 dict를 목표 비중 표로 변환 | 연결 | B6, C1 |
 | 잔고 조회 | `kis/kis_broker.py` | 주문 | 됨 | 모의·실전 조회 성공 (12/19) | A1 실전 보유 종목의 잔고 필드 확인 |
@@ -43,7 +43,7 @@
 | 알림 | `reporting/notifier.py`, `jobs/rebalance.py` | 운영 | 됨 (미확인 수량·주문번호, 이전 강제 종료 알림 포함) | 대역·화면 출력 | B7, B11 실제 수신 검증 |
 | 일일 점검 | `jobs/daily.py` | 데이터 | 됨 (수동 해결 후 확인된 잔고 기준 포함) | 연결 | B9 |
 
-정리는 두 가지다. `fill_tracker.settle`은 멈춘 직후와 `--mode settle`에서 남은 수량을 취소한다. 정리 명령은 15:16 예약 및 리밸런싱 service 실패 시 자동 실행된다. `recovery.py`는 새 trade와 plan을 시작할 때 이전 주문을 주문 시각·유형·수량으로 확인하고 잔고까지 대조한다. 확인하지 못하면 `UNRESOLVED_ORDERS`로 막고, 주문을 다시 보내지는 않는다. 미완료 주문이 모두 정리된 뒤 남은 잔고 불일치는 B18(8-5)의 절차로 해결한다.
+정리는 두 가지다. `fill_tracker.settle`은 멈춘 직후와 `--mode settle`에서 남은 수량을 취소한다. 정리 명령은 10:46 예약(모의 시험 기준. 주문 시작 16분 뒤) 및 리밸런싱 service 실패 시 자동 실행된다. `recovery.py`는 새 trade와 plan을 시작할 때 이전 주문을 주문 시각·유형·수량으로 확인하고 잔고까지 대조한다. 확인하지 못하면 `UNRESOLVED_ORDERS`로 막고, 주문을 다시 보내지는 않는다. 미완료 주문이 모두 정리된 뒤 남은 잔고 불일치는 B18(8-5)의 절차로 해결한다.
 
 ## 3. 확인한 방법과 결과
 
@@ -120,7 +120,7 @@ B19 추가 점검에서 재주문 순서, 접수 응답 유실 복원 후 미요
 | B14 | 정정 전 주문 가능 금액·매도 가능 수량 재조회 구현 완료 | KIS가 미체결 수량을 매도 가능 수량에서 미리 빼면 매도 정정이 `INSUFFICIENT_POSITION`으로 막혀 취소됨 (대역으로 재현) | 6장 10번으로 확인. 미리 뺀다면 묶인 수량·금액을 더해 비교하거나 `recheck_before_retry`를 끈다 | 주문, 운영 |
 | A1 | 실전 계좌 인증·잔고 조회·시세 조회 성공 (12/19) | 당시 보유 종목이 없어 실전 `sellable`·`value` 필드는 미확인 | 추가 입금 뒤 `kis_broker real`로 재조회하고 보유 종목이 생기면 두 필드를 확인 (`order-checklist.md` 2장) | 주문 |
 | B17 | 모의 예약 실행 조건 보완 구현 완료 | 모의 환경은 지원 범위의 공식 휴장일 파일로 판단하고 실전 환경은 KIS 개장일 대조를 유지 | Linux 서버의 모의 plan·daily 예약 실행 확인 | 운영 |
-| B8 | 정리 예약 실행 구현 완료 | 평일 15:16 정리 및 리밸런싱 service 실패 시 자동 정리하도록 연결 | 8-1 모의 계좌 장중·Linux 서버 검증 | 운영 |
+| B8 | 정리 예약 실행 구현 완료 | 평일 10:46(주문 시작 16분 뒤) 정리 및 리밸런싱 service 실패 시 자동 정리하도록 연결 | 8-1 모의 계좌 장중·Linux 서버 검증 | 운영 |
 | B18 | 잔고 불일치 수동 해결 절차 구현 완료 | 미완료 주문을 정리하고 운영자가 확인한 전체 수량과 현재 KIS 잔고가 일치하면 해당 대조 기록을 해결 처리 | 8-5에 따라 모의 계좌·HTS에서 검증 | 운영 |
 | B22 | IOC지정가(`ioc_limit`)를 KIS에서 확인하지 못함 | 주문구분 코드 11과 모의 계좌 지원 여부를 모른다. KIS가 잔량을 취소 수량으로 알려 주지 않으면 일부만 체결된 주문에서 4분 뒤 `ORDER_NOT_FULLY_FILLED`로 멈춘다 (대역으로 재현). 전량 체결은 영향 없음 | 6장 12번. 모의 계좌에서는 `ioc_limit`을 같은 단가의 지정가로 보내 전체 흐름을 시험하고(잔량은 `fill_wait_sec` 뒤 취소, 재주문 없음), IOC 자체는 실전에서 1주로 확인 | 주문 |
 | B19 | IOC 최초 주문 우선·잔량 재주문·확정 거절 및 응답 유실 복원 후 미주문 종목 재실행 구현 완료 | 매도·매수 단계별 최초 주문을 먼저 처리하고 종목별 자동 취소 확인 10초 후 최초 지정가·계획 잔량으로 최대 3회 추가 신규 주문. 당일 종목별 최초·수동 재실행 포함 최대 4회 요청. 미확정 주문 차단 및 복원 순서를 유지 | 모의 지정가로 전체 실행·정리·복원 흐름을 확인하고, B22 IOC 응답 확인 후 실제 재주문 검증 | 운영, 주문 |
@@ -293,7 +293,7 @@ python jobs/rebalance.py --env paper --mode settle    # 실전은 --env live --c
 | 구현 항목 | 내용 | 이유 |
 | --- | --- | --- |
 | `rebalance-settle.service` | `Type=oneshot`, 위 명령. `--env`, `--settings`, `--db`는 `rebalance.service`와 같게 | DB가 다르면 남은 주문을 찾지 못함 |
-| `rebalance-settle.timer` | `OnCalendar=Mon..Fri *-*-* 15:16:00 Asia/Seoul`, `AccuracySec=1s`, `Persistent=true` | 리밸런싱은 늦어도 15:15쯤 끝나고, 15:20부터 종가 동시호가. 응답 없는 신규 주문도 요청 5분 뒤라 미접수로 정할 수 있음 |
+| `rebalance-settle.timer` | `OnCalendar=Mon..Fri *-*-* 10:46:00 Asia/Seoul`(모의 시험 기준. 아래 이유는 실전 15:00 기준인 15:16으로 적혀 있다), `AccuracySec=1s`, `Persistent=true` | 리밸런싱은 늦어도 15:15쯤 끝나고, 15:20부터 종가 동시호가. 응답 없는 신규 주문도 요청 5분 뒤라 미접수로 정할 수 있음 |
 | `rebalance.service`에 추가 | `OnFailure=rebalance-settle.service` | 죽은 직후 바로 정리 |
 | `rebalance.service`에 추가 | `TimeoutStopSec=300` | 종료 신호를 받으면 정리하고 끝내는 데 2분 남짓 걸림. 기본값 90초면 도중에 강제 종료됨 |
 | 두 service에 추가 | `Wants=network-online.target`, `After=network-online.target` | 부팅 직후 실행과 종료 중 정리에 네트워크가 필요 |
@@ -403,7 +403,7 @@ uv run python -m jobs.kpi_report --env paper --from 2026-12-21 --to 2027-01-08 -
 
 ### 8-9. KPI 예약 실행과 Slack 보고
 
-- `kpi-pre-close.timer`는 평일 15:18:30에 조회 전용 작업을 시작한다. 15:20 전 완료된 조회만 장중 판정에 사용한다. `daily.timer`는 15:40 일일 점검을 시작하고, 점검의 종료 상태를 SQLite에 기록한 뒤 KPI를 집계한다. 실패로 끝난 점검도 확보한 원자료로 집계한다.
+- 아래 시각은 모의 시험용 예약 기준이고 `config/kpi.yaml`의 times와 같이 움직인다 (실전 15:00 기준으로는 15:18:30, 15:20, 15:40). `kpi-pre-close.timer`는 평일 10:48:30에 조회 전용 작업을 시작한다. 10:50(`pre_close_end`) 전 완료된 조회만 장중 판정에 사용한다. `daily.timer`는 11:10 일일 점검을 시작하고, 점검의 종료 상태를 SQLite에 기록한 뒤 KPI를 집계한다. 실패로 끝난 점검도 확보한 원자료로 집계한다.
 - 기존 `notify.on` 목록에 `kpi_report`를 추가하고, `notify.channel: slack`과 `.env`의 `SLACK_WEBHOOK_URL`을 설정한다. 당일 핵심 KPI와 누적 결과를 보낸다. 누적 시작일은 `config/kpi.yaml`의 `report_from`으로 지정하거나 모의·실전 환경별 최초 예정 회차를 사용한다.
 - Slack 전송에 실패해도 저장한 보고서와 일일 점검 상태를 보존한다. 전송 결과는 `journalctl --user -u daily.service`에서 확인한다. 특정 날짜의 보고를 다시 보내려면 해당 날짜를 지정한다.
 

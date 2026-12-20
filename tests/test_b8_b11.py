@@ -166,11 +166,11 @@ def test_systemd_settle_units_share_rebalance_config_and_schedule():
     assert settle["Type"] == "oneshot"
     assert settle["WorkingDirectory"] == original["WorkingDirectory"]
     assert settle["EnvironmentFile"] == original["EnvironmentFile"]
-    assert settle["ExecStart"] == original["ExecStart"].replace("--mode plan", "--mode settle")
+    assert settle["ExecStart"] == original["ExecStart"].replace("--mode trade", "--mode settle")
     parsed = ConfigParser(interpolation=None)
     parsed.read(units / "rebalance-settle.timer", encoding="utf-8")
     timer = parsed["Timer"]
-    assert timer["OnCalendar"] == "Mon..Fri *-*-* 15:16:00 Asia/Seoul"
+    assert timer["OnCalendar"] == "Mon..Fri *-*-* 10:46:00 Asia/Seoul"
     assert timer["AccuracySec"] == "1s" and timer["Persistent"] == "true"
     assert timer["Unit"] == "rebalance-settle.service"
 
@@ -183,7 +183,7 @@ def test_systemd_collects_kpi_before_close_and_reports_after_daily():
     assert "--trigger scheduled --capture pre-close" in capture["Service"]["ExecStart"]
     timer = ConfigParser(interpolation=None)
     timer.read(units / "kpi-pre-close.timer", encoding="utf-8")
-    assert timer["Timer"]["OnCalendar"] == "Mon..Fri *-*-* 15:18:30 Asia/Seoul"
+    assert timer["Timer"]["OnCalendar"] == "Mon..Fri *-*-* 10:48:30 Asia/Seoul"
     assert timer["Timer"]["Persistent"] == "false"
     daily = ConfigParser(interpolation=None)
     daily.read(units / "daily.service", encoding="utf-8")
@@ -209,6 +209,8 @@ ExecStart="@PROJECT@/.venv/bin/python" -m jobs.rebalance --env paper --mode plan
     (target / "rebalance.service").write_text(previous.replace("@PROJECT@", ROOT.as_posix()), encoding="utf-8")
     daily = (ROOT / "deploy/systemd/daily.service").read_text(encoding="utf-8").replace("@PROJECT@", ROOT.as_posix())
     (target / "daily.service").write_text(daily.replace(" --trigger scheduled --kpi-report", ""), encoding="utf-8")
+    timer = (ROOT / "deploy/systemd/rebalance.timer").read_text(encoding="utf-8")
+    (target / "rebalance.timer").write_text(timer.replace("10:30:00", "15:00:00"), encoding="utf-8")  # 옮기기 전 예약 시각
     command = [sys.executable, "-X", "utf8", "-", ROOT.as_posix(), str(target)]
     # 실제 서버의 unit 설치 및 활성화 대신 렌더러만 실행한다.
     # Windows 경로는 설치 스크립트의 Linux 경로와 같은 슬래시 표현을 사용한다.
@@ -216,6 +218,7 @@ ExecStart="@PROJECT@/.venv/bin/python" -m jobs.rebalance --env paper --mode plan
     subprocess.run(command, input=renderer, encoding="utf-8", check=True, capture_output=True)
     assert (target / "rebalance-settle.timer").exists()
     assert (target / "kpi-pre-close.timer").exists()
+    assert (target / "rebalance.timer").read_text(encoding="utf-8") == timer
     assert (target / "daily.service").read_text(encoding="utf-8") == daily
     assert (target / "rebalance.service").read_text(encoding="utf-8") == expected.replace("@PROJECT@", ROOT.as_posix())
     customized = target / "rebalance.service"
