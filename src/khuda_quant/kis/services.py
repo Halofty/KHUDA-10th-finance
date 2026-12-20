@@ -3,11 +3,13 @@
 #
 # 구조
 # - KisServices(env, settings): env는 demo | real. settings에서 쓰는 값
-#     strategy.tickers(후보 종목, 따옴표로 감싼 6자리), strategy.name·params, execution.order_type, order_window
+#     strategy.tickers(후보 종목, 따옴표로 감싼 6자리), strategy.name·params, execution.order_type·limit_band, order_window
 #   KIS 접속은 처음 필요할 때 한다(broker). 그래야 인증 실패도 rebalance가 runs에 남기고 알린다
 # - refresh_prices: 직전 거래일까지 일봉 수집 → 검증. 문제는 data_problems로 넘겨 risk_gate가 막는다 (DATA_INVALID)
 #     현재가는 후보 + 보유 종목 전부 (후보에서 빠진 보유 종목도 매도하려면 시세가 있어야 점검을 통과한다)
 # - target_weights: 등록된 전략 실행 / account: 잔고 + 주문 가능 금액 / order_plans: plan_orders 결과를 이름 붙은 행으로
+#     order_type이 ioc_limit이면 계획마다 주문 단가(limit_price = 현재가 ± limit_band, 호가 단위)를 붙인다
+#     ioc_limit은 잔량이 바로 취소되어 정정이 없다 (on_unfilled: cancel, max_retries: 0만 받는다)
 # - place: KisError(거절) → rejected, KisUnknown(응답 없음) → unknown
 #     구분하지 않으면 확실한 거절도 unknown으로 남아 다음 실행이 UNRESOLVED_ORDERS로 막힌다
 # - track: fill_tracker에 broker와 마감 시각(order_window 끝), 주문 접수 때 받은 조직번호(취소에 필요)를 붙여 넘긴다
@@ -19,6 +21,7 @@ import logging
 import time as time_module
 from collections import Counter
 from datetime import datetime
+from decimal import Decimal
 from functools import cached_property
 from zoneinfo import ZoneInfo
 
@@ -31,7 +34,7 @@ from khuda_quant.execution.order_planner import plan_orders
 from khuda_quant.execution.reconcile import compare_positions
 from khuda_quant.execution.risk_gate import valid_ticker
 from khuda_quant.kis.client import KisError, KisUnknown
-from khuda_quant.kis.kis_broker import ORD_DVSN, KisBroker
+from khuda_quant.kis.kis_broker import ORD_DVSN, KisBroker, ioc_limit_price
 from khuda_quant.market_day import is_trading_day, parse_order_window
 from khuda_quant.strategy.core import load_strategy
 from khuda_quant.strategy.universe import configured_candidates_path, read_candidates
@@ -49,9 +52,18 @@ class KisServices:
         if not settle_only and (not isinstance(self.tickers, list) or not self.tickers
                 or len(set(self.tickers)) != len(self.tickers) or not all(valid_ticker(ticker) for ticker in self.tickers)):
             raise ValueError('settings의 strategy.tickers에 중복 없는 6자리 종목코드 목록이 필요합니다 (예: ["091160", "102970"])')
-        self.order_type = None if settle_only else (settings.get("execution") or {}).get("order_type", "best_limit")
+        policy = settings.get("execution") or {}
+        self.order_type = None if settle_only else policy.get("order_type", "best_limit")
         if not settle_only and self.order_type not in ORD_DVSN:
             raise ValueError(f"execution.order_type은 {', '.join(ORD_DVSN)} 중 하나여야 합니다")
+        self.limit_band = None  # ioc_limit 전용: 현재가에서 이 비율만큼 불리한 가격까지 체결을 허용한다
+        if self.order_type == "ioc_limit":
+            band = policy.get("limit_band")
+            if isinstance(band, bool) or not isinstance(band, (int, float)) or not 0 < band < 0.3:
+                raise ValueError("ioc_limit에는 execution.limit_band가 필요합니다 (예: 0.01 = 현재가에서 1%까지)")
+            if policy.get("on_unfilled") == "reprice" or policy.get("max_retries"):
+                raise ValueError("ioc_limit은 잔량이 바로 취소되어 정정하지 않습니다. on_unfilled: cancel, max_retries: 0으로 두세요")
+            self.limit_band = Decimal(str(band))
         self.org_nos = {}  # 주문번호 → 조직번호
         if broker is not None:
             self.broker = broker
@@ -103,12 +115,16 @@ class KisServices:
 
     def order_plans(self, targets, market, account, settings, *, side=None):
         equity = account["cash_available"] + sum(account["market_values"].values())
+        band = self.limit_band
         rows = plan_orders(
             "", {row["ticker"]: row["target_weight"] for row in targets}, account["positions"],
             {ticker: quote["price"] for ticker, quote in market["quotes"].items()},
             equity, account["cash_available"], sellable=account["sellable"],
+            # 수량은 현재가로 정하되, KIS는 매수 가능 금액을 주문 단가(현재가 × (1 + band))로 따지므로 그만큼 남긴다
+            buffer=band / (1 + band) if band else 0,
         )  # plan_id·run_id는 rebalance의 store가 붙이므로 쓰지 않는다
-        return [{"ticker": ticker, "side": row_side, "quantity": quantity, "limit_price": limit}
+        return [{"ticker": ticker, "side": row_side, "quantity": quantity,
+                 "limit_price": ioc_limit_price(row_side, market["quotes"][ticker], band) if band else limit}
                 for _, _, ticker, row_side, quantity, limit in rows if side in (None, row_side)]
 
     def quote(self, ticker):
@@ -116,7 +132,8 @@ class KisServices:
 
     def place(self, plan):
         try:
-            reply = self.broker.place(plan["ticker"], plan["side"], plan["quantity"], self.order_type)
+            price = (plan.get("limit_price") or 0) if self.order_type == "ioc_limit" else 0
+            reply = self.broker.place(plan["ticker"], plan["side"], plan["quantity"], self.order_type, price)
         except KisUnknown:  # KisError의 하위라 먼저 잡는다
             return {"status": "unknown"}
         except KisError as error:
