@@ -2,9 +2,11 @@
 # - 보내기 전에 키·토큰·계좌번호를 가린다. 설정이나 환경변수를 통째로 넣지 않는다
 # 이벤트 이름과 짧은 메시지만 전달하고, 외부 알림 실패 시에도 주문을 다시 시도하지 않는다.
 # --check-slack은 운영자가 설정된 Webhook의 접수를 시험할 때만 사용한다.
+# run_report(실행이 SQLite에 남긴 기록 요약)와 log(경고 로그)는 notify.on에 적었을 때만 보낸다. LogAlerts가 로그를 알림으로 넘긴다.
 
 import argparse
 from collections.abc import Mapping
+import logging
 import os
 import re
 from urllib.parse import urlsplit
@@ -12,7 +14,8 @@ from urllib.parse import urlsplit
 import requests
 
 
-EVENTS = frozenset({"plan", "order", "fill", "error", "mismatch", "skip", "daily_report"})
+OPT_IN = frozenset({"run_report", "log"})  # on에 적어야만 보낸다. 적지 않은 설정의 알림은 전과 같다
+EVENTS = frozenset({"plan", "order", "fill", "error", "mismatch", "skip", "daily_report"}) | OPT_IN
 MASK = "[REDACTED]"
 SECRET_NAMES = (
     "KIS_APP_KEY", "KIS_APP_SECRET", "KIS_ACCT_STOCK", "KIS_PAPER_APP_KEY",
@@ -80,7 +83,7 @@ class Notifier:
         if self.channel not in ("stdout", "slack"):
             raise ValueError("notify.channel은 stdout 또는 slack을 사용합니다")
         # PyYAML의 기본 로더는 따옴표 없는 on 키를 True로 읽을 수 있다.
-        selected = config.get("on", config.get(True, sorted(EVENTS)))
+        selected = config.get("on", config.get(True, sorted(EVENTS - OPT_IN)))
         if not isinstance(selected, (list, tuple)) or any(not isinstance(event, str) or event not in EVENTS for event in selected):
             raise ValueError("알 수 없는 알림 이벤트 설정")
         self.events = frozenset(selected)
@@ -110,6 +113,25 @@ class Notifier:
                 pass
         self.output(f"[알림 전송 실패] {message}")
         return False
+
+
+class LogAlerts(logging.Handler):
+    """경고 이상의 로그(KIS 거절 사유처럼 화면에만 남던 문구)를 log 이벤트로도 보낸다."""
+
+    def __init__(self, notifier):
+        super().__init__(logging.WARNING)
+        self.notifier, self.sending = notifier, False
+
+    def emit(self, record):
+        if self.sending:  # 알림을 보내는 중에 나온 로그를 다시 알림으로 보내지 않는다
+            return
+        self.sending = True
+        try:
+            self.notifier.send("log", record.getMessage())
+        except Exception:  # 알림 실패가 주문 흐름을 멈추지 않는다
+            self.handleError(record)
+        finally:
+            self.sending = False
 
 
 def main(argv=None, *, environ=None, output=print, post=None):
