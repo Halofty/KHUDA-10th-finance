@@ -451,14 +451,17 @@ def resolve_reconciliation(connection, reconciliation_id: int, note: str,
     )
 
 
-def manually_confirmed_positions(connection) -> dict[str, int] | None:
+def manually_confirmed_positions(connection, *, with_time=False):
     """수동 대조 이후 새 주문이 없는 동안 확인한 실제 잔고를 기준으로 반환한다."""
     row = connection.execute(
-        "SELECT confirmed_positions FROM reconciliation_resolutions "
+        "SELECT confirmed_positions, resolved_at FROM reconciliation_resolutions "
         "WHERE resolution_id=(SELECT max(resolution_id) FROM reconciliation_resolutions) "
         "AND last_order_id=(SELECT coalesce(max(id),0) FROM orders)"
     ).fetchone()
-    return json.loads(row[0]) if row is not None else None
+    if row is None:
+        return None
+    positions = json.loads(row[0])
+    return (positions, row[1]) if with_time else positions
 
 
 def daily_order_usage(connection, day: date, *, same_plan_id=None) -> tuple[int, set[str]]:
@@ -514,6 +517,7 @@ def rejected_reorder_plans(connection, day: date) -> dict[str, dict]:
         filled = sum(filled_quantity_for_plan(connection, plan_id) for plan_id in {r["plan_id"] for r in requests})
         eligible[ticker] = {"side": first["side"], "quantity": max(0, first["quantity"] - filled),
                             "limit_price": first["limit_price"],
+                            "order_id": last["id"],
                             "attempts": sum(r["kind"] == "new" for r in requests)}
     return eligible
 

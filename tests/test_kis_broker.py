@@ -120,6 +120,25 @@ def test_order_lookup_keeps_recovery_identifiers_if_present():
     assert (row["order_date"], row["order_time"], row["order_kind"]) == ("20261221", "150305", "revise")
 
 
+def test_order_observation_preserves_missing_quantities(monkeypatch):
+    rows = pd.DataFrame([{
+        "odno": "0000000002", "ord_gno_brno": "91252", "orgn_odno": "0000000000",
+        "pdno": "069500", "sll_buy_dvsn_cd": "02", "ord_qty": "1", "tot_ccld_qty": "1",
+        "tot_ccld_amt": "10000", "rmn_qty": "", "cncl_cfrm_qty": "0", "ord_unpr": "10000",
+        "ord_dt": "20261221", "ord_tmd": "150305",
+    }])
+    def call(fn, **kwargs):
+        assert kwargs["sll_buy_dvsn_cd"] == "00" and kwargs["inqr_strt_dt"] == "20261221"
+        return rows, pd.DataFrame()
+
+    monkeypatch.setattr(kis_broker.client, "call", call)
+    broker = object.__new__(kis_broker.KisBroker)
+    broker.env, broker.trenv, broker._inquire_daily_ccld = "demo", SimpleNamespace(my_acct="", my_prod=""), None
+    [order] = broker.order_observation(date(2026, 12, 21))
+    assert order["remaining_qty"] is None and order["rejected_qty"] is None
+    assert order["cancelled_qty"] == 0 and order["order_price"] == 10000 and "org_no" not in order
+
+
 def _quote(prpr="35200", nav="35000.00", stop="N", stat="55"):
     etf = pd.DataFrame([{"stck_prpr": prpr, "nav": nav, "stck_llam": "24500", "stck_mxpr": "45500"}])
     stock = pd.DataFrame([{"temp_stop_yn": stop, "iscd_stat_cls_code": stat}])

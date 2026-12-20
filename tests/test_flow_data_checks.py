@@ -8,7 +8,7 @@ import sys
 import pandas as pd
 import pytest
 
-from jobs import daily, fetch_prices
+from jobs import daily, fetch_prices, kpi_events
 from khuda_quant.data.fetchers import FdrFetcher
 from khuda_quant.execution.order_planner import plan_orders
 from khuda_quant.reporting.notifier import Notifier
@@ -106,6 +106,12 @@ def account(monkeypatch, tmp_path):
         def positions(self):
             return {A: 3}
 
+        def order_observation(self, day):
+            return []
+
+        def quote(self, ticker):
+            return {"price": 105, "quote_received_at": Clock.now(daily.KST).isoformat()}
+
     monkeypatch.setattr(daily, "datetime", Clock)
     monkeypatch.setattr(daily, "KisBroker", Broker)
     monkeypatch.setattr("khuda_quant.data.fetchers.fdr.DataReader", raw)
@@ -174,6 +180,40 @@ def test_b9_entry_point_and_two_fills(account, capsys):
     assert report["open_reconciliations"] == 0
     assert report["orders"] == report["fills"] == 2
     assert con.execute("SELECT status FROM runs WHERE job='daily'").fetchone()[0] == "ok"
+    evidence = {row[0]: json.loads(row[1]) for row in con.execute("SELECT kind, payload FROM kpi_observations")}
+    assert evidence == {"orders": [], "positions": {"positions": {A: 3}},
+                        "position_check": {"expected": {A: 3}, "differences": 0, "baseline_at": MONDAY.isoformat()}}
+
+
+def test_pre_close_capture_distinguishes_empty_orders_from_failed_query(account, monkeypatch):
+    con, args = account
+    monkeypatch.setattr(Clock, "now", staticmethod(lambda tz: NOW.replace(hour=15, minute=19)))
+    assert daily.main([*args, "--capture", "pre-close"]) == 0
+
+    def failed(*args):
+        raise RuntimeError("응답 원문에 계좌가 있을 수 있음")
+
+    monkeypatch.setattr(daily.KisBroker, "order_observation", failed)
+    assert daily.main([*args, "--capture", "pre-close"]) == 1
+    rows = con.execute(
+        "SELECT o.payload, o.error_code, o.observed_at FROM kpi_observations o "
+        "JOIN kpi_run_contexts c USING (run_id) WHERE c.mode='pre_close' AND o.kind='orders' ORDER BY observation_id"
+    )
+    assert [tuple(row) for row in rows] == [("[]", None, "2026-10-26T15:19:00+09:00"),
+                                          (None, "RuntimeError", "2026-10-26T15:19:00+09:00")]
+
+
+def test_kpi_operator_events_keep_independent_incident_and_slack_times(tmp_path):
+    path = tmp_path / "paper.sqlite3"
+    incident = ["incident", "test-1", "--at", "2026-10-26T06:12:00Z", "--trial", "--db", str(path)]
+    received = ["slack_received", "test-1", "--at", "2026-10-26T15:12:03+09:00", "--trial", "--db", str(path)]
+    assert kpi_events.main(incident) == kpi_events.main(received) == kpi_events.main(incident) == 0
+    with pytest.raises(SystemExit):
+        kpi_events.main([*incident, "--at", "2026-10-26T15:12:01+09:00"])
+    with closing(db.connect(path)) as con:
+        assert [tuple(row) for row in con.execute(
+            "SELECT kind, occurred_at, trial FROM kpi_operator_events ORDER BY occurred_at"
+        )] == [("incident", "2026-10-26T15:12:00+09:00", 1), ("slack_received", "2026-10-26T15:12:03+09:00", 1)]
 
 
 def test_b9_mismatch_and_stale_price(account):

@@ -106,12 +106,14 @@ class KisServices:
                                                candidates=candidates, **params)
 
     def account(self, tickers):
-        held = self.broker.holdings()
+        observe = getattr(self.broker, "holdings_observation", None)
+        held, cash = observe() if callable(observe) else (self.broker.holdings(), {})
         return {
             "positions": {ticker: row["qty"] for ticker, row in held.items()},
             "sellable": {ticker: row["sellable"] for ticker, row in held.items()},
             "market_values": {ticker: row["value"] for ticker, row in held.items()},
             "cash_available": self.broker.cash_available(tickers[0]),
+            "cash": cash,
         }
 
     def order_plans(self, targets, market, account, settings, *, side=None):
@@ -130,6 +132,10 @@ class KisServices:
 
     def quote(self, ticker):
         return self.broker.quote(ticker)
+
+    def order_book(self, ticker):
+        order_book = getattr(self.broker, "order_book", None)
+        return order_book(ticker) if callable(order_book) else None
 
     def place(self, plan):
         try:

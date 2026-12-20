@@ -43,7 +43,7 @@ from zoneinfo import ZoneInfo
 
 from khuda_quant.execution.risk_gate import integer, nav_gap_reasons
 from khuda_quant.kis.client import KisError, KisUnknown
-from khuda_quant.store import db
+from khuda_quant.store import db, kpi
 
 KST = ZoneInfo("Asia/Seoul")
 POLL_SEC = 10
@@ -79,7 +79,8 @@ def _retry_quote(broker, ticker, policy):
     return None
 
 
-def _request(connection, broker, plan_id, kind, current, now, order_type, *, before_send=None):
+def _request(connection, broker, plan_id, kind, current, now, order_type, *, before_send=None,
+             check_id=None, quantity=None, clock=None):
     # 정정·취소 요청을 먼저 기록하고 보낸다. 반환: 새 주문 {order_id, order_no, org_no} | None(거절) | "unknown"
     with db.transaction(connection):
         order_id = db.record_order_request(connection, plan_id, now, kind=kind)
@@ -90,6 +91,8 @@ def _request(connection, broker, plan_id, kind, current, now, order_type, *, bef
         return None
     try:
         if kind == "revise":
+            kpi.record_dispatch(connection, order_id, check_id, clock(), quantity, order_type,
+                                "revise_remainder", prior_order_id=current["order_id"])
             reply = broker.revise(current["order_no"], current["org_no"], order_type)
         else:
             reply = broker.cancel(current["order_no"], current["org_no"])
@@ -173,10 +176,11 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
                 or retries >= policy["max_retries"] or not retry_ready()):
             return False
         quote = _retry_quote(broker, status["ticker"], policy)
-        if quote is None or (before_retry is not None and not before_retry(status, quote)):
+        if quote is None:
             return False
+        approval = True if before_retry is None else before_retry(status, quote)
         # 느린 시세/잔고 응답 뒤에도 마감과 STOP을 다시 확인한다.
-        return (may_revise is None or may_revise()) and retry_ready()
+        return approval if approval and (may_revise is None or may_revise()) and retry_ready() else False
 
     while True:
         current = orders[-1]
@@ -193,9 +197,11 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
         if on_unfilled == "keep":
             return report(False)
 
-        if allow_revise(status):
+        if approval := allow_revise(status):
             reply = _request(connection, broker, plan_id, "revise", current, clock(),
-                             policy.get("order_type", "best_limit"), before_send=retry_ready)
+                             policy.get("order_type", "best_limit"), before_send=retry_ready,
+                             check_id=approval if type(approval) is int else None,
+                             quantity=status["remaining_qty"], clock=clock)
             if reply == "unknown":
                 return report(False)
             if reply:

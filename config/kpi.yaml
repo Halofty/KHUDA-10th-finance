@@ -1,0 +1,22 @@
+thresholds:
+  nav_gap: 0.005
+  slippage_bp: 10
+  sell_proceeds_pct: 95
+  completion_pct: 90
+  weight_error_pp: 2
+  unattended_streak: 3
+
+times:
+  order_start: "15:00"
+  order_end: "15:10"
+  pre_close_start: "15:16"
+  pre_close_end: "15:20"
+  daily_start: "15:40"
+  signal_due: null
+
+# 운영팀이 시세 유효 시간과 알림 기한을 확정하면 초 단위로 입력한다.
+max_quote_age_sec: null
+max_alert_delay_sec: null
+# 계획 시점과 15:20 직전에 동일한 KIS 현금 필드를 평가에 사용한다.
+portfolio_cash_field: null
+required_recovery_cases: [lost_response, forced_exit, partial_restart]

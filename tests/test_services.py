@@ -690,6 +690,12 @@ def test_fill_completed_by_revise_continues(flow):
     assert all(quantity == filled for quantity, filled in run.query(
         "SELECT p.quantity,sum(f.quantity) FROM order_plans p JOIN orders o USING(plan_id) "
         "JOIN fills f ON f.order_id=o.id GROUP BY p.plan_id"))
+    [(reason, stage, kind, quantity)] = run.query(
+        "SELECT d.reason, c.stage, o.kind, d.quantity FROM kpi_order_dispatches d "
+        "JOIN kpi_order_checks c USING (check_id) JOIN orders o ON o.id=d.prior_order_id "
+        "WHERE d.reason='revise_remainder'"
+    )
+    assert (reason, stage, kind) == ("revise_remainder", "revise", "new") and quantity > 0
 
 
 def test_best_limit_policy_is_accepted(flow):
@@ -783,6 +789,8 @@ def test_nav_deferred_buy_does_not_reserve_other_symbols_cash(flow, monkeypatch,
     assert run.query(f"SELECT quantity,status FROM order_plans WHERE ticker='{second}'") == [
         (quantity, "done" if mode == "trade" else "planned")]
     assert run.query(f"SELECT quantity,status FROM order_plans WHERE ticker='{first}'") == [(3, "blocked")]
+    assert run.query("SELECT s.quantity, s.reference_price FROM kpi_initial_plans s JOIN order_plans p USING (plan_id) "
+                     f"WHERE p.ticker='{second}'") == [(0, run.broker._price(second))]
     assert run.broker.held[LOSER] == 10
     if mode == "trade":
         assert run.broker.held[second] == quantity
@@ -938,7 +946,9 @@ def test_ioc_limit_sends_each_order_once_without_waiting(flow):
     assert planned == {o["ticker"]: o["limit_price"] for o in run.broker.orders.values()}
 
 
-def test_ioc_limit_partial_fill_gives_other_symbols_a_first_order_before_retry(flow):
+def test_ioc_limit_partial_fill_gives_other_symbols_a_first_order_before_retry(flow, monkeypatch):
+    book = {"bid": 14000, "ask": 14010, "received_at": MONDAY.isoformat()}
+    monkeypatch.setattr(KisDouble, "order_book", lambda *args: book, raising=False)
     run = flow(execution=IOC, fill=lambda n, qty: 10 if n == 1 else qty)
     assert run.status == "ok", run.reason
     first, other, retry = run.broker.orders.values()
@@ -950,6 +960,12 @@ def test_ioc_limit_partial_fill_gives_other_symbols_a_first_order_before_retry(f
     assert retry["filled_qty"] == retry["qty"]
     assert not run.broker.cancels and run.elapsed == timedelta(seconds=10)
     assert run.query("SELECT requested_quantity FROM orders ORDER BY id") == [(o["qty"],) for o in (first, other, retry)]
+    first_dispatch, other_dispatch, retry_dispatch = run.query(
+        "SELECT d.order_id, d.reason, d.prior_order_id, d.book, c.stage, d.quantity "
+        "FROM kpi_order_dispatches d JOIN kpi_order_checks c USING (check_id) ORDER BY d.dispatch_id"
+    )
+    assert json.loads(first_dispatch[3]) == json.loads(other_dispatch[3]) == book
+    assert retry_dispatch[1:] == ("ioc_remainder", first_dispatch[0], None, "reorder", retry["qty"])
     assert any("미체결" in alert and "종료 확인" in alert for alert in run.alerts)
     assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
 
@@ -991,6 +1007,21 @@ def test_ioc_reorders_rotate_symbols_with_slow_requests_and_delayed_visibility(f
                                        tzinfo=MONDAY.tzinfo)
             assert sent_at - closed_at[earlier["order_no"]] >= timedelta(seconds=10)
     assert run.elapsed < timedelta(minutes=3, seconds=18)
+
+
+def test_kpi_does_not_record_dispatch_when_stop_appears_after_request_record(flow, monkeypatch, tmp_path):
+    record_request = rebalance.db.record_order_request
+
+    def stop_after_request(*args, **kwargs):
+        order_id = record_request(*args, **kwargs)
+        (tmp_path / "STOP").touch()
+        return order_id
+
+    monkeypatch.setattr(rebalance.db, "record_order_request", stop_after_request)
+    run = flow()
+    assert run.reason == "STOP_FILE" and not run.broker.orders
+    assert run.query("SELECT status, broker_rejected FROM orders") == [("rejected", 0)]
+    assert run.query("SELECT order_id FROM kpi_order_dispatches") == []
 
 
 def test_ioc_limit_below_market_stops_after_three_additional_orders_for_the_day(flow):
