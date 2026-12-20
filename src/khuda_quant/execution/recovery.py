@@ -66,9 +66,12 @@ def _find_unknown(broker, connection, plan, order, parent_no, claimed):
     requested = _request_time(order)
     day = requested.date()
     candidates = broker.find_orders(plan["ticker"], plan["side"], day=day)
+    # IOC 재주문은 계획의 총수량이 아니라 해당 신규 주문에 저장된 실제 요청 수량과 대조한다.
+    requested_quantity = db.new_order_quantity(order, plan["quantity"])
+    request_plan = {**plan, "quantity": requested_quantity} if requested_quantity is not None else plan
     matches = [
         row for row in candidates
-        if _matches_request(row, plan, order["kind"], parent_no, requested)
+        if _matches_request(row, request_plan, order["kind"], parent_no, requested)
         and (day, row["order_no"]) not in claimed
         and not db.order_number_used(connection, day, row["order_no"])
     ]
@@ -79,16 +82,10 @@ def _find_unknown(broker, connection, plan, order, parent_no, claimed):
 def _validate_fill_status(row, plan, order, day):
     if not _same_order(row, plan, order["order_no"], day):
         raise ValueError("조회한 주문의 식별 정보 불일치")
-    qty, filled, remaining = (row.get(key) for key in ("qty", "filled_qty", "remaining_qty"))
-    cancelled = row.get("cancelled_qty", 0)
-    rejected = row.get("rejected_qty", 0)
-    if (not integer(qty, 1) or not integer(filled) or not integer(remaining)
-            or not integer(cancelled) or not integer(rejected) or qty > plan["quantity"]
-            or filled + remaining + cancelled + rejected > qty
-            or (order["kind"] == "new" and qty != plan["quantity"])):
+    if not fill_tracker.valid_fill_quantities(row, plan["quantity"], db.new_order_quantity(order, plan["quantity"])):
         raise ValueError("조회한 주문의 수량 불일치")
     amount = money(row.get("filled_amt"))
-    if amount < 0 or (filled == 0) != (amount == 0):
+    if amount < 0 or (row["filled_qty"] == 0) != (amount == 0):
         raise ValueError("조회한 체결 금액 불일치")
 
 
@@ -133,6 +130,8 @@ def _recover_plan(broker, connection, plan, settings, clock, sleep, *, cancel):
     if collected is None:
         return False
     updates, executions, orders = collected
+    if not fill_tracker.prior_new_orders_closed(executions):
+        return False
     plan_id = plan["plan_id"]
     with db.transaction(connection):
         for order in updates:
@@ -141,6 +140,7 @@ def _recover_plan(broker, connection, plan, settings, clock, sleep, *, cancel):
         for order, row in executions:
             db.record_cumulative_fill(connection, order["id"], order["order_no"],
                                       row["filled_qty"], row["filled_amt"], clock())
+            fill_tracker.mark_confirmed_rejection(connection, order, row)
         if db.filled_quantity_for_plan(connection, plan_id) > plan["quantity"]:
             raise ValueError("복원한 체결 수량이 계획을 초과합니다")
 
@@ -178,6 +178,7 @@ def _recover_plan(broker, connection, plan, settings, clock, sleep, *, cancel):
     with db.transaction(connection):
         db.record_cumulative_fill(connection, order["id"], order["order_no"],
                                   final["filled_qty"], final["filled_amt"], clock())
+        fill_tracker.mark_confirmed_rejection(connection, order, final)
         return db.filled_quantity_for_plan(connection, plan_id) <= plan["quantity"]
 
 
