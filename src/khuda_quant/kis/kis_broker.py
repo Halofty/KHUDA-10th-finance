@@ -12,7 +12,8 @@
 #     보유 종목에 공란이 있거나 같은 종목이 두 줄이면 ValueError
 # - cash_available(ticker): 매수 가능 조회 → 미수 없이 살 수 있는 금액(nrcvb_buy_amt, 원)
 # - place(ticker, side, qty, order_type): 현금 주문 → {order_no, org_no}
-#     order_type: best_limit(최유리지정가, 전략팀 결정) | market(시장가). 둘 다 단가 "0"
+#     order_type: best_limit(최유리지정가) | market(시장가)는 단가 "0", ioc_limit(IOC지정가)은 단가(price)를 넣는다
+#     모의 계좌(demo)에서는 ioc_limit을 같은 단가의 지정가(00)로 보낸다. 잔량이 남으므로 호출자(fill_tracker)가 취소한다
 #     KisUnknown이면 접수됐을 수 있음 → 호출자가 unknown으로 기록하고 find_orders로 확인 (재전송 금지)
 # - fills(order_no): 당일 주문 한 건의 상태 → {주문·체결·잔량·취소·거부 수량, 체결 금액}. 아직 안 보이면 None
 # - find_orders(ticker, side, day): 해당 거래일(date 또는 YYYYMMDD, 기본 당일)의 종목·매매구분 주문 전부 (정리 및 복원용)
@@ -37,7 +38,8 @@ from khuda_quant.kis import client
 
 HALTED_STATUS = "58"  # 주식 현재가 iscd_stat_cls_code 58: 거래정지 (KIS 문서 기준). 정상 종목은 55·57로 온다 (12/19 모의에서 확인)
 # 11: IOC지정가 = 단가를 정해 내고, 바로 체결되지 않은 잔량은 거래소가 취소한다 (정정·취소 요청이 필요 없음)
-# ponytail: 코드 11과 모의 계좌 지원 여부는 KIS에서 아직 확인하지 못했다 (python-kis는 11, 실전 전용으로 표기). 12/21 장중 확인
+# ponytail: 코드 11은 KIS에서 아직 확인하지 못했다 (python-kis는 11, 실전 전용으로 표기). 12/21 장중 실전 1주로 확인
+# 모의 계좌는 IOC지정가를 받지 않는 것으로 보고(KIS에서는 미확인) 같은 단가의 지정가(00)로 보낸다 → KisBroker.place
 ORD_DVSN = {"best_limit": "03", "market": "01", "ioc_limit": "11"}
 SIDE_CODE = {"sell": "01", "buy": "02"}  # 체결 조회의 매도매수구분
 SIDE_NAME = {code: side for side, code in SIDE_CODE.items()}
@@ -229,9 +231,11 @@ class KisBroker:
         # 단가는 ioc_limit에만 넣는다. 최유리지정가·시장가는 KIS가 정하므로 0
         if (order_type == "ioc_limit") != (price > 0) or price != int(price):
             raise ValueError(f"주문 단가는 ioc_limit일 때만 양의 정수: {order_type} {price}")
+        # 모의 계좌: IOC지정가 대신 같은 단가의 지정가. 거래소가 잔량을 취소해 주지 않아 fill_tracker가 fill_wait_sec 뒤 취소한다
+        ord_dvsn = "00" if self.env == "demo" and order_type == "ioc_limit" else ORD_DVSN[order_type]
         output = client.call(
             self._order_cash, **self._account(), ord_dv=side, pdno=ticker,
-            ord_dvsn=ORD_DVSN[order_type], ord_qty=str(qty), ord_unpr=str(int(price)), excg_id_dvsn_cd="KRX",
+            ord_dvsn=ord_dvsn, ord_qty=str(qty), ord_unpr=str(int(price)), excg_id_dvsn_cd="KRX",
             sll_type="01" if side == "sell" else "",  # 01: 일반매도
         )
         return parse_order(output)
@@ -272,12 +276,16 @@ def demo_round_trip(broker: KisBroker, ticker: str, order_type: str) -> None:
     # 1주 매수 → 체결 조회 → 잔량 정정 → 정정 주문 조회 → 잔량 취소 → 잔고. 응답 필드 확인용이라 원본도 출력
     print("시세:", quote := broker.quote(ticker))
     print("주문 전 보유:", broker.positions())
-    price = ioc_limit_price("buy", quote, "0.01") if order_type == "ioc_limit" else 0  # IOC는 잔량이 바로 취소되어 아래 정정·취소를 건너뛴다
+    price = ioc_limit_price("buy", quote, "0.01") if order_type == "ioc_limit" else 0  # 모의에서는 이 단가의 지정가로 나간다
     order = broker.place(ticker, "buy", 1, order_type, price)
     print("주문:", order)
     time.sleep(3)
     print("체결 조회:", status := broker.fills(order["order_no"]))
-    if status and status["remaining_qty"] > 0:
+    if status and status["remaining_qty"] > 0 and order_type == "ioc_limit":  # 정정 없이 잔량만 취소한다
+        print("취소:", broker.cancel(order["order_no"], order["org_no"]))
+        time.sleep(3)
+        print("취소 후 조회:", broker.fills(order["order_no"]))
+    elif status and status["remaining_qty"] > 0:
         revised = broker.revise(order["order_no"], order["org_no"], order_type)
         print("정정:", revised)
         time.sleep(3)
