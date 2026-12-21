@@ -67,6 +67,7 @@ class KisDouble:
         self.clock, self.cash, self.held, self.fill = clock, cash, dict(held or {}), fill
         self.nav_gap, self.error, self.lost, self.orders, self.order_types = nav_gap, error, lost, {}, []
         self.cancels = []  # 취소도 KIS에서는 원주문번호가 달린 별도 주문이다
+        self.stock_quotes = []  # 일반 주식 시세로 조회한 종목
 
     def _price(self, ticker):
         return int(CLOSES.loc[pd.Timestamp(self.clock().date()), ticker])
@@ -81,6 +82,10 @@ class KisDouble:
         price = self._price(ticker)
         return {"ticker": ticker, "date": self.clock().date().isoformat(), "price": price, "nav_gap": self.nav_gap,
                 "lower_limit": int(price * 0.7), "upper_limit": int(price * 1.3), "halted": False}
+
+    def stock_quote(self, ticker):  # 일반 주식: iNAV 항목이 없고 호가 단위가 다르다
+        self.stock_quotes.append(ticker)
+        return {key: value for key, value in self.quote(ticker).items() if key != "nav_gap"} | {"etf": False}
 
     def _new(self, ticker, side, qty, orig="", done=None):
         no = f"N{len(self.orders) + 1}"
@@ -173,6 +178,35 @@ def flow(tmp_path, monkeypatch):
         return SimpleNamespace(status=result.status, reason=result.reason, alerts=alerts, broker=broker, query=query,
                                elapsed=now[0] - start)
     return run
+
+
+def test_kospi_universe_picks_among_liquid_stocks_and_quotes_only_what_it_trades(flow, monkeypatch):
+    """universe: kospi — 상장 목록에서 일봉이 온전한 종목 중 거래대금 상위 안에서 고르고, 고른 종목만 주식 시세로 조회한다."""
+    # 000020은 일봉이 없는 종목(신규 상장·거래정지)이라 후보에서 빠진다. 069500은 상장 목록 밖의 보유 ETF다
+    monkeypatch.setattr(FdrFetcher, "kospi_listing", staticmethod(lambda: [LOSER, *WINNERS, "000020"]))
+    strategy = {"name": "momentum", "universe": "kospi", "liquid_top": 2,
+                "params": {"lookback": 20, "top_n": 1, "invested": 1.0}, "version": "momentum-20-1-1-v1"}
+    monkeypatch.setitem(globals(), "SETTINGS", {**SETTINGS, "strategy": strategy})
+    # 시험용 설정의 max_nav_gap을 뺀다 (일반 주식에는 iNAV가 없다)
+    monkeypatch.setitem(globals(), "BEST", {key: value for key, value in BEST.items() if key != "max_nav_gap"})
+    as_of = CLOSES.loc[:"2026-10-23"]
+    liquid = as_of.iloc[-1][[LOSER, *WINNERS]].nlargest(2).index  # 대역의 거래량은 모두 1이라 거래대금 순위 = 종가 순위
+    winner = (as_of.iloc[-1] / as_of.iloc[-21] - 1)[liquid].idxmax()
+    run = flow(cash=3_000_000, held={"069500": 2})
+    assert (run.status, run.reason) == ("ok", None) and not any(gate_results(run).values())
+    assert run.query("SELECT ticker, target_weight FROM targets") == [(winner, 1.0)]  # 0%인 후보는 넘기지 않는다
+    assert set(run.broker.stock_quotes) == {winner}  # 후보 전부가 아니라 뽑힌 종목만 조회
+    assert [(o["ticker"], o["side"]) for o in run.broker.orders.values()] == [("069500", "sell"), (winner, "buy")]
+
+
+def test_kospi_universe_settings_are_checked_at_start():
+    strategy = {"name": "momentum", "universe": "kospi", "liquid_top": 200}
+    for wrong in ({**strategy, "universe": "kosdaq"}, {**strategy, "tickers": ["091160"]}, {**strategy, "liquid_top": 0}):
+        with pytest.raises(ValueError):
+            KisServices("demo", {"strategy": wrong, "execution": IOC}, broker=object())
+    with pytest.raises(ValueError, match="max_nav_gap"):  # iNAV 한도를 둔 채로는 주식 주문이 모두 막힌다
+        KisServices("demo", {"strategy": strategy, "execution": {**IOC, "max_nav_gap": 0.005}}, broker=object())
+    assert KisServices("demo", {"strategy": strategy, "execution": IOC}, broker=object()).liquid_top == 200
 
 
 def gate_results(run):
