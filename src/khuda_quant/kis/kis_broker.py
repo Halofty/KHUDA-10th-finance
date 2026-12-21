@@ -21,11 +21,14 @@
 #     ETF/ETN 현재가(etf_inquire_price)로 현재가·NAV(장중이면 iNAV)·상하한가, 주식 현재가(inquire_price)로 거래정지
 #     halted: True(정지) | False(거래 가능) | None(응답이 공란이라 모름 → risk_gate가 막음)
 #     nav_gap = 현재가 / NAV - 1. ±0.5% 넘으면 주문 안 함(전략팀 8-3)은 risk_gate가 판단
+# - stock_quote(ticker): 일반 주식 시세 → {ticker, date, price, etf: False, lower_limit, upper_limit, halted, tick}
+#     주식 현재가만 조회한다. iNAV가 없어 nav 항목이 없고, 주문 단가는 주식 호가 단위(tick_size)로 맞춘다
 # - revise(order_no, org_no, order_type): 잔량 전부를 최유리지정가로 정정 (= 취소 후 재주문) → 정정 주문의 {order_no, org_no}
 # - cancel(order_no, org_no): 잔량 전부 취소 → 취소 주문의 {order_no, org_no}
 #     이미 다 체결됐으면 KIS가 거절(KisError) → 호출자가 fills로 다시 확인
 # - 직접 확인: uv run --env-file .env python -m khuda_quant.kis.kis_broker demo [종목코드]
 #     종목코드를 주면 1주 매수 → 체결 조회 → 잔량 정정 → 정정 주문 조회 → 잔량 취소 → 잔고까지 한 번에 (장중에만)
+import logging
 import sys
 import time
 from datetime import date, datetime
@@ -68,26 +71,49 @@ def query_market_open(env: str, day: date) -> bool:
     return parse_market_open(rows, day)
 
 
+def _halted(s):
+    stop, status = s["temp_stop_yn"], str(s["iscd_stat_cls_code"])
+    halted = stop == "Y" or status == HALTED_STATUS
+    return halted if halted or (stop == "N" and status.isdigit()) else None
+
+
 def parse_quote(ticker: str, etf: pd.DataFrame, stock: pd.DataFrame, day: str) -> dict:
     e, s = etf.iloc[0], stock.iloc[0]
     price, nav = _num(e["stck_prpr"]), float(e["nav"] or 0)
-    stop, status = s["temp_stop_yn"], str(s["iscd_stat_cls_code"])
-    halted = stop == "Y" or status == HALTED_STATUS
     return {
         "ticker": ticker, "date": day, "price": price, "nav": nav,
         "nav_gap": price / nav - 1 if nav else None,  # NAV가 없으면 판단 불가 → None
         "lower_limit": _num(e["stck_llam"]), "upper_limit": _num(e["stck_mxpr"]),
-        "halted": halted if halted or (stop == "N" and status.isdigit()) else None,
+        "halted": _halted(s),
     }
+
+
+def parse_stock_quote(ticker: str, stock: pd.DataFrame, day: str) -> dict:
+    # 일반 주식: 주식 현재가 응답만 쓴다. iNAV가 없으므로 nav·nav_gap을 넣지 않는다 (risk_gate가 iNAV 검사를 건너뛴다)
+    # etf=False는 호가 단위 선택에 쓴다. tick은 KIS가 알려 준 현재가의 호가 단위(aspr_unit, 없으면 None)
+    s = stock.iloc[0]
+    return {
+        "ticker": ticker, "date": day, "price": _num(s["stck_prpr"]), "etf": False,
+        "lower_limit": _num(s["stck_llam"]), "upper_limit": _num(s["stck_mxpr"]),
+        "halted": _halted(s), "tick": _optional_int(s.get("aspr_unit")),
+    }
+
+
+def tick_size(price, *, etf: bool = True) -> int:
+    # KRX 호가 단위. ETF: 2,000원 미만 1원, 이상 5원. 일반 주식은 가격대별 7단계 (2023-01-25 개편 기준)
+    if etf:
+        return 5 if price >= 2000 else 1
+    return next((tick for below, tick in ((2000, 1), (5000, 5), (20000, 10), (50000, 50), (200000, 100), (500000, 500))
+                 if price < below), 1000)
 
 
 def ioc_limit_price(side: str, quote: dict, band) -> int:
     # IOC지정가의 주문 단가: 현재가에서 band만큼 불리한 쪽(매수는 위, 매도는 아래)까지만 체결을 허용한다
-    # - 호가 단위에 맞춘다 (ETF: 2,000원 미만 1원, 이상 5원). 매수는 내림, 매도는 올림이라 band를 넘지 않는다
+    # - 호가 단위에 맞춘다 (tick_size. 시세에 etf=False가 있으면 일반 주식 기준). 매수는 내림, 매도는 올림이라 band를 넘지 않는다
     # - 상·하한가 밖의 단가는 KIS가 거절하므로 그 안으로 넣는다
     band = Decimal(str(band))
     raw = Decimal(str(quote["price"])) * (1 + band if side == "buy" else 1 - band)
-    tick = 5 if raw >= 2000 else 1
+    tick = tick_size(raw, etf=quote.get("etf", True))
     price = int((raw / tick).to_integral_value(ROUND_FLOOR if side == "buy" else ROUND_CEILING) * tick)
     return max(int(quote["lower_limit"]), min(int(quote["upper_limit"]), price))
 
@@ -261,6 +287,15 @@ class KisBroker:
         received = datetime.now(ZoneInfo("Asia/Seoul"))
         return {**parse_quote(ticker, etf, stock, received.date().isoformat()), "quote_received_at": received.isoformat()}
 
+    def stock_quote(self, ticker: str) -> dict:
+        # 일반 주식 시세. ETF 현재가 조회는 부르지 않는다
+        stock = client.call(self._inquire_price, env_dv=self.env, fid_cond_mrkt_div_code="J", fid_input_iscd=ticker)
+        received = datetime.now(ZoneInfo("Asia/Seoul"))
+        quote = {**parse_stock_quote(ticker, stock, received.date().isoformat()), "quote_received_at": received.isoformat()}
+        if quote["tick"] not in (None, tick_size(quote["price"], etf=False)):  # 호가 단위 표가 KIS와 다르면 주문이 거절된다
+            logging.warning("호가 단위 불일치 %s: KIS %s, 표 %s", ticker, quote["tick"], tick_size(quote["price"], etf=False))
+        return quote
+
     def order_book(self, ticker: str) -> dict:
         book = client.call(_fetch_order_book, ticker=ticker)
         received = datetime.now(ZoneInfo("Asia/Seoul"))
@@ -359,6 +394,7 @@ if __name__ == "__main__":
     print("보유:", broker.holdings())
     print("매수 가능 금액(005930 기준):", broker.cash_available("005930"))
     print("시세(069500):", broker.quote("069500"))
+    print("주식 시세(005930):", broker.stock_quote("005930"))  # tick이 None이거나 호가 단위 불일치 경고가 나면 표를 고친다
     # 호출 간격 확인: 잔고 조회 5번을 연달아 —> 초당 호출 초과가 나면 경고 로그
     start = time.monotonic()
     for _ in range(5):
