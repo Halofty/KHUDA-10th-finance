@@ -152,6 +152,12 @@ def limit_fetch(fetch, interval):
     return limited
 
 
+def _failure(cls, message):
+    # 호출자는 예외 종류만 기록하는 곳이 많다 (INTERNAL_ERROR:KisUnknown 등). 어느 호출이 왜 실패했는지는 여기서 로그로 남긴다
+    logging.warning("KIS 호출 실패: %s", message[:300])
+    return cls(message)
+
+
 def call(fn, **kwargs):
     global _last_response
     _last_response = None
@@ -159,14 +165,14 @@ def call(fn, **kwargs):
         result = fn(**kwargs)
     except requests.RequestException as e:  # 연결 끊김 등: 서버가 받았는지 알 수 없음
         # 예외 원문에는 요청 주소의 계좌번호(CANO)가 들어 있을 수 있어 종류만 남긴다
-        raise KisUnknown(f"{fn.__name__}: 응답 없음 ({type(e).__name__})") from e
+        raise _failure(KisUnknown, f"{fn.__name__}: 응답 없음 ({type(e).__name__})") from e
     res = _last_response
     if res is None:
         raise KisError(f"{fn.__name__}: KIS 호출이 없었음 (connect()를 먼저 해야 함)")
     if not res.isOK():
         # HTTP 200이 아니면 vendor가 APIRespError(status_code 있음)를 돌려준다 → 처리 여부 불명확
         cls = KisUnknown if getattr(res, "status_code", None) is not None else KisError
-        raise cls(f"{fn.__name__}: {res.getErrorCode()} {res.getErrorMessage()}")
+        raise _failure(cls, f"{fn.__name__}: {res.getErrorCode()} {res.getErrorMessage()}")
     return result
 
 

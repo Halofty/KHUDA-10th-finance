@@ -154,8 +154,7 @@ class KisServices:
             reply = self.broker.place(plan["ticker"], plan["side"], plan["quantity"], self.order_type, price)
         except KisUnknown:  # KisError의 하위라 먼저 잡는다
             return {"status": "unknown"}
-        except KisError as error:
-            logging.warning("KIS 주문 거절: %s", error)
+        except KisError:  # 거절 사유는 client.call이 로그로 남긴다
             return {"status": "rejected"}
         self.org_nos[reply["order_no"]] = reply["org_no"]
         return {"status": "accepted", "order_no": reply["order_no"]}

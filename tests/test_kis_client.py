@@ -130,7 +130,7 @@ def test_query_retries_on_rate_limit_but_order_does_not(clock, rejected):
     assert sent == [True]
 
 
-def test_call_raises_when_vendor_swallowed_error(clock):
+def test_call_raises_when_vendor_swallowed_error(clock, caplog):
     fetch, _ = make_fetch([FakeResp(False, "EGW00123", "기간이 만료된 token")])
     limited = limit_fetch(fetch, 0)
 
@@ -140,9 +140,11 @@ def test_call_raises_when_vendor_swallowed_error(clock):
 
     with pytest.raises(KisError, match="EGW00123"):
         call(vendor_fn)
+    # 호출자가 예외 종류만 남겨도 어느 호출이 왜 실패했는지 로그에 있다
+    assert caplog.messages == ["KIS 호출 실패: vendor_fn: EGW00123 기간이 만료된 token"]
 
 
-def test_call_marks_no_response_as_unknown():
+def test_call_marks_no_response_as_unknown(caplog):
     import requests
 
     def order_without_response():
@@ -151,6 +153,7 @@ def test_call_marks_no_response_as_unknown():
     with pytest.raises(KisUnknown) as exc:
         call(order_without_response)
     assert "50001234" not in str(exc.value)  # 이 메시지는 로그에 남는다
+    assert caplog.messages == ["KIS 호출 실패: order_without_response: 응답 없음 (ConnectionError)"]
 
 
 def test_server_that_never_answers_times_out_as_unknown(home, monkeypatch):
