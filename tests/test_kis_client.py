@@ -105,6 +105,8 @@ def make_fetch(responses):
 
 
 RATE_LIMITED = FakeResp(False, "500", '{"msg_cd":"EGW00201","msg1":"초당 거래건수를 초과하였습니다."}')
+# 12/21 모의 계좌 10:30 실행을 멈춘 응답 그대로
+LEDGER_LIMITED = FakeResp(False, "500", '{"rt_cd":"1","msg1":"원장에서 허용 가능한 초당 거래건수를 초과하였습니다.","msg_cd":"EGW00215"}')
 
 
 def test_calls_keep_minimum_interval(clock):
@@ -115,19 +117,20 @@ def test_calls_keep_minimum_interval(clock):
     assert clock.sleeps == [0.5]  # 첫 호출은 바로, 두 번째는 0.5초 기다림
 
 
-def test_query_retries_on_rate_limit_but_order_does_not(clock):
-    fetch, sent = make_fetch([RATE_LIMITED, FakeResp()])
+@pytest.mark.parametrize("rejected", [RATE_LIMITED, LEDGER_LIMITED], ids=["EGW00201", "EGW00215"])
+def test_query_retries_on_rate_limit_but_order_does_not(clock, rejected):
+    fetch, sent = make_fetch([rejected, FakeResp()])
     limited = limit_fetch(fetch, 0.5)
     assert limited("/q", "T", "", {}).isOK()  # 조회: 한 번 걸리고 다시 보내 성공
     assert sent == [False, False]
 
-    fetch, sent = make_fetch([RATE_LIMITED, FakeResp()])
+    fetch, sent = make_fetch([rejected, FakeResp()])
     limited = limit_fetch(fetch, 0.5)
     assert not limited("/o", "T", "", {}, postFlag=True).isOK()  # 주문: 다시 보내지 않음
     assert sent == [True]
 
 
-def test_call_raises_when_vendor_swallowed_error(clock):
+def test_call_raises_when_vendor_swallowed_error(clock, caplog):
     fetch, _ = make_fetch([FakeResp(False, "EGW00123", "기간이 만료된 token")])
     limited = limit_fetch(fetch, 0)
 
@@ -137,9 +140,11 @@ def test_call_raises_when_vendor_swallowed_error(clock):
 
     with pytest.raises(KisError, match="EGW00123"):
         call(vendor_fn)
+    # 호출자가 예외 종류만 남겨도 어느 호출이 왜 실패했는지 로그에 있다
+    assert caplog.messages == ["KIS 호출 실패: vendor_fn: EGW00123 기간이 만료된 token"]
 
 
-def test_call_marks_no_response_as_unknown():
+def test_call_marks_no_response_as_unknown(caplog):
     import requests
 
     def order_without_response():
@@ -148,6 +153,7 @@ def test_call_marks_no_response_as_unknown():
     with pytest.raises(KisUnknown) as exc:
         call(order_without_response)
     assert "50001234" not in str(exc.value)  # 이 메시지는 로그에 남는다
+    assert caplog.messages == ["KIS 호출 실패: order_without_response: 응답 없음 (ConnectionError)"]
 
 
 def test_server_that_never_answers_times_out_as_unknown(home, monkeypatch):

@@ -15,7 +15,7 @@
 # 4. 호출 제한기: connect()가 vendor의 ka._url_fetch(모든 API 함수가 거치는 공통 호출)를 limit_fetch로 감싼다.
 #    vendor 파일은 고치지 않는다. vendor 함수는 호출할 때마다 ka._url_fetch를 찾으므로 감싼 함수가 쓰인다.
 #    - lock으로 한 번에 하나씩, 최소 간격(INTERVAL: demo 1초, real 1/15초)을 지킨다. 연속조회 다음 페이지도 포함
-#    - 조회(GET): EGW00201(초당 호출 초과)이면 1초 쉬고 다시 (최대 RATE_LIMIT_RETRIES번)
+#    - 조회(GET): EGW00201·EGW00215(초당 호출 초과)이면 1초 쉬고 다시 (최대 RATE_LIMIT_RETRIES번)
 #    - 주문(POST): 자동 재시도 안 함
 #
 # 5. call(fn, **kwargs): vendor 함수를 실행하고, 실패면 KisError를 낸다.
@@ -46,7 +46,8 @@ VENDOR_DIR = Path(__file__).parent / "vendor"
 SERVERS = {"demo": "vps", "real": "prod"}
 INTERVAL = {"demo": 1.0, "real": 1 / 15}  # 최소 호출 간격(초). demo 0.5초에서 EGW00201 남(26.12.02)
 TIMEOUT = 10  # 초. 조회 응답은 느릴 때 약 3.7초였다(26.11.30)
-RATE_LIMIT_CODE = "EGW00201"
+# 초당 호출 초과. EGW00215는 "원장에서 허용 가능한 초당 거래건수를 초과" — 간격 1초를 지킨 모의 10:30 실행에서 남(26.12.21)
+RATE_LIMIT_CODES = ("EGW00201", "EGW00215")
 RATE_LIMIT_RETRIES = 3
 # ponytail: 마지막 응답 하나만 기억 — 한 프로세스에서 한 스레드로 호출한다고 가정. 여러 스레드면 threading.local로 바꾼다
 _last_response = None
@@ -118,8 +119,10 @@ def connect(env: str):
     return ka.getTREnv()
 
 
-def _rate_limited(res) -> bool:
-    return not res.isOK() and RATE_LIMIT_CODE in f"{res.getErrorCode()} {res.getErrorMessage()}"
+def _rate_limited(res):
+    """초당 호출 초과로 거절됐으면 그 오류 코드, 아니면 None."""
+    text = "" if res.isOK() else f"{res.getErrorCode()} {res.getErrorMessage()}"
+    return next((code for code in RATE_LIMIT_CODES if code in text), None)
 
 
 def limit_fetch(fetch, interval):
@@ -137,15 +140,22 @@ def limit_fetch(fetch, interval):
                 last_at[0] = time.monotonic()
                 res = fetch(api_url, ptr_id, tr_cont, params, appendHeaders, postFlag, hashFlag)
                 # 주문(postFlag)은 재전송하지 않고, 조회만 초당 제한에 걸렸을 때 쉬고 다시
-                if postFlag or not _rate_limited(res) or attempt == RATE_LIMIT_RETRIES:
+                code = _rate_limited(res)
+                if postFlag or not code or attempt == RATE_LIMIT_RETRIES:
                     break
-                logging.warning("KIS 초당 호출 초과(%s) — 1초 쉬고 다시: %s", RATE_LIMIT_CODE, api_url)
+                logging.warning("KIS 초당 호출 초과(%s) — 1초 쉬고 다시: %s", code, api_url)
                 time.sleep(1)
             _last_response = res
             return res
 
     limited.limited = True
     return limited
+
+
+def _failure(cls, message):
+    # 호출자는 예외 종류만 기록하는 곳이 많다 (INTERNAL_ERROR:KisUnknown 등). 어느 호출이 왜 실패했는지는 여기서 로그로 남긴다
+    logging.warning("KIS 호출 실패: %s", message[:300])
+    return cls(message)
 
 
 def call(fn, **kwargs):
@@ -155,14 +165,14 @@ def call(fn, **kwargs):
         result = fn(**kwargs)
     except requests.RequestException as e:  # 연결 끊김 등: 서버가 받았는지 알 수 없음
         # 예외 원문에는 요청 주소의 계좌번호(CANO)가 들어 있을 수 있어 종류만 남긴다
-        raise KisUnknown(f"{fn.__name__}: 응답 없음 ({type(e).__name__})") from e
+        raise _failure(KisUnknown, f"{fn.__name__}: 응답 없음 ({type(e).__name__})") from e
     res = _last_response
     if res is None:
         raise KisError(f"{fn.__name__}: KIS 호출이 없었음 (connect()를 먼저 해야 함)")
     if not res.isOK():
         # HTTP 200이 아니면 vendor가 APIRespError(status_code 있음)를 돌려준다 → 처리 여부 불명확
         cls = KisUnknown if getattr(res, "status_code", None) is not None else KisError
-        raise cls(f"{fn.__name__}: {res.getErrorCode()} {res.getErrorMessage()}")
+        raise _failure(cls, f"{fn.__name__}: {res.getErrorCode()} {res.getErrorMessage()}")
     return result
 
 
