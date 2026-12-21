@@ -162,5 +162,22 @@ def test_quote_with_blank_status_is_unknown_not_tradable(blank):
     assert _quote(**blank)["halted"] is None
 
 
+@pytest.mark.parametrize("price, tick", [(1999, 1), (2000, 5), (4995, 5), (5000, 10), (19990, 10), (20000, 50), (49950, 50),
+                                         (50000, 100), (199900, 100), (200000, 500), (499500, 500), (500000, 1000)])
+def test_stock_tick_size_by_price_band(price, tick):
+    assert kis_broker.tick_size(price, etf=False) == tick
+    assert kis_broker.tick_size(price) == (5 if price >= 2000 else 1)  # ETF는 그대로
+
+
+def test_stock_quote_has_no_nav_and_order_price_follows_stock_ticks():
+    stock = pd.DataFrame([{"stck_prpr": "67200", "stck_mxpr": "87300", "stck_llam": "47100", "temp_stop_yn": "N",
+                           "iscd_stat_cls_code": "55", "aspr_unit": "100"}])
+    quote = kis_broker.parse_stock_quote("272210", stock, "2026-12-21")
+    assert quote["etf"] is False and quote["tick"] == 100 and quote["halted"] is False
+    assert "nav" not in quote and "nav_gap" not in quote  # risk_gate가 iNAV 검사를 건너뛰는 조건
+    assert kis_broker.ioc_limit_price("buy", quote, "0.01") == 67800   # 67,872원 → 100원 단위 내림 (ETF 기준이면 67,870)
+    assert kis_broker.ioc_limit_price("sell", quote, "0.01") == 66600  # 66,528원 → 100원 단위 올림
+
+
 def test_quote_without_nav_has_no_gap():
     assert _quote(nav="")["nav_gap"] is None

@@ -45,6 +45,11 @@ class FdrFetcher:                     #시세수집에 필요한 함수들 모�
             raise ValueError("invalid date range")
         return ticker, *dates.strftime("%Y-%m-%d")
 
+    @staticmethod
+    def kospi_listing() -> list[str]:
+        # 코스피 상장 주식 전체의 종목코드 (보통주·우선주 포함, ETF는 들어 있지 않다)
+        return fdr.StockListing("KOSPI")["Code"].astype(str).tolist()
+
     @staticmethod                  #실제 시세 가져옴
     def extract_data(query):
         return fdr.DataReader(*query)

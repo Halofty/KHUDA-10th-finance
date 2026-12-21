@@ -259,7 +259,8 @@ class _Run:
 
     def target_quantity_reasons(self, plan, account, target_weights, quote):
         # 실제 운용 후보가 명시된 경우만 독립 검산한다. 기존 가상 입력은 전략 계산이 생략돼 있다.
-        if not (self.settings.get("strategy") or {}).get("tickers") or not isinstance(quote, Mapping):
+        strategy = self.settings.get("strategy") or {}
+        if not (strategy.get("tickers") or strategy.get("universe")) or not isinstance(quote, Mapping):
             return []
         try:
             price = money(quote.get("price"))
