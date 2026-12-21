@@ -29,7 +29,7 @@
 #     # run_report(리밸런싱 DB 기록 요약)와 log(KIS 거절 등 경고 로그)도 on에서 선택한다.
 
 # 아래는 모의 계좌 자동 주문 시험용 값이다 (tests/fixtures/momentum_mock.yaml과 같은 전략·한도). 확정 전략·한도가 아니다.
-# 예약(deploy/systemd)은 그 주 첫 거래일 10:30에 --env paper --mode trade로 이 파일을 읽는다.
+# 예약(deploy/systemd)은 그 주 첫 거래일 15:00에 --env paper --mode trade로 이 파일을 읽는다.
 # 실전으로 넘어갈 때는 전략·한도를 확정값으로 바꾸고 paper_only 줄을 지운다.
 paper_only: true           # 이 줄이 있으면 --env live 실행을 거부한다
 max_order_krw: 4500000     # 모의 잔고 약 1,000만원 × 종목당 40% = 약 400만원

@@ -6,14 +6,13 @@ thresholds:
   weight_error_pp: 2
   unattended_streak: 3
 
-# deploy/systemd의 예약 시각과 같이 움직인다. 지금은 모의 예약(10:30 주문, 10:46 정리, 10:48:30 조회, 11:10 점검) 기준이다.
-# 실전을 15:00에 예약할 때는 15:00 / 15:10 / 15:16 / 15:20 / 15:40으로 되돌린다.
+# deploy/systemd의 예약 시각(15:00 주문, 15:16 정리, 15:18:30 조회, 15:40 점검)과 같이 움직인다. 예약을 옮기면 같이 고친다.
 times:
-  order_start: "10:30"
-  order_end: "10:40"
-  pre_close_start: "10:46"
-  pre_close_end: "10:50"
-  daily_start: "11:10"
+  order_start: "15:00"
+  order_end: "15:10"
+  pre_close_start: "15:16"
+  pre_close_end: "15:20"
+  daily_start: "15:40"
   signal_due: null
 
 # 운영팀이 시세 유효 시간과 알림 기한을 확정하면 초 단위로 입력한다.

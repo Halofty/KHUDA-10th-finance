@@ -24,7 +24,7 @@
   jobs/backtest.py     : 전략 선택 → 목표 비중(target_weight) → bt 백테스트 → 비교·검증
                          → 확정되면 config/settings.yaml의 strategy 항목을 고쳐 커밋
 
-[운용] systemd timer가 평일 10:30에 조건 검사, 그 주 첫 거래일에 모의 계좌 trade 실행 (모의 주문)
+[운용] systemd timer가 평일 15:00에 조건 검사, 그 주 첫 거래일에 모의 계좌 trade 실행 (모의 주문)
   market_day (ExecCondition) : 휴장일 파일로 거래일·시간 판단 + 실전에서 KIS 개장일 대조, 건너뛰면 사유를 SQLite에 기록
   jobs/rebalance.py    : 실행 잠금 → 미체결·이전 상태 정리 → 시세 갱신 → 확정 전략으로 목표 비중
                          → 잔고 조회 → 정수 주 주문 계획 → 사전 점검 → 매도 → 체결 확인
@@ -171,7 +171,7 @@ uv run --env-file .env python -m khuda_quant.reporting.notifier --check-slack
 ```
 
 Linux 서버에서 `uv sync`, `.env`와 모의 운용 설정을 준비한 뒤 사용자 systemd에 예약 실행을 설치한다.
-기본 예약은 모의 계좌 시험용으로 그 주 첫 거래일 10:30 모의 trade(주문), 평일 10:46 미완료 주문 정리, 10:48:30 KPI 조회, 11:10 일일 점검이다. 실전 예약은 없다. 실전을 전략팀이 정한 15:00에 예약할 때는 timer 시각과 `config/kpi.yaml`의 times를 함께 15:00 기준으로 되돌린다. ExecCondition은 모의 환경의 거래일을 지원 범위의 휴장일 파일로 확인하고, 실전 환경에서는 KIS 개장일도 대조한다. 실행 조건을 충족하지 못한 사유는 DB에 기록한다.
+기본 예약은 그 주 첫 거래일 15:00 모의 trade(주문), 평일 15:16 미완료 주문 정리, 15:18:30 KPI 조회, 15:40 일일 점검이다. 실전 예약은 없다. 예약 시각을 옮길 때는 timer와 `config/kpi.yaml`의 times를 함께 고친다. ExecCondition은 모의 환경의 거래일을 지원 범위의 휴장일 파일로 확인하고, 실전 환경에서는 KIS 개장일도 대조한다. 실행 조건을 충족하지 못한 사유는 DB에 기록한다.
 리밸런싱 service 실패 시 OnFailure가 주문 정리 service를 실행한다. 두 service의 환경·설정·DB는 동일해야 하며, 기본값을 변경할 때 함께 맞춘다. 오류·건너뜀 알림에는 DB에 남은 미확인 수량과 마지막 확인 주문번호가 포함된다. 종료되지 않은 이전 실행은 잠금을 얻은 다음 실행에서 failed로 기록하고 알린다.
 일일 점검 종료 뒤 KPI 결과를 SQLite에 저장한다. Slack 요약을 받으려면 `notify.channel`을 `slack`으로 두고 `notify.on`에 `kpi_report`를 추가한다. `.env`의 `SLACK_WEBHOOK_URL`을 사용한다. [KPI 예약·알림 절차](docs/flow-check.md#8-9-kpi-예약-실행과-slack-보고)
 
