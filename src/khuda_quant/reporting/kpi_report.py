@@ -463,22 +463,12 @@ def _recovery(events, required, pre_close_end, now):
     return Assessment(status, result.value, successes, len(required))
 
 
-def _alert_receipts(incidents, receipts, max_delay, now):
+def _alert_receipts(incidents, receipts):
+    # 장애마다 Slack 수신 기록이 장애 시각 이후에 있는지만 본다. 걸린 시간은 알림의 장애 시각과 Slack 시각으로 사람이 본다
     if not incidents:
         return Assessment("not_applicable")
-    if max_delay is None:
-        return Assessment("unmeasurable", denominator=len(incidents))
-    received = pending = 0
-    for row in incidents:
-        sent = row["at"]
-        due = sent + timedelta(seconds=max_delay)
-        delivered = receipts.get((row["event_key"], row["trial"]))
-        if delivered is not None and sent <= delivered <= due:
-            received += 1
-        elif now < due:
-            pending += 1
-    result = _ratio(received, len(incidents))
-    return Assessment("provisional", result.value, received, len(incidents)) if pending else result
+    received = sum((at := receipts.get((row["event_key"], row["trial"]))) is not None and at >= row["at"] for row in incidents)
+    return _ratio(received, len(incidents))
 
 
 def _run_status(runs, mode):
@@ -499,9 +489,8 @@ def _daily_report(connection, day, environment, config, events, now):
     incident_rows = [row for row in events if row["kind"] == "incident" and row["at"].date() == day]
     receipts = {(row["event_key"], row["trial"]): row["at"] for row in events if row["kind"] == "slack_received"}
     result = dict.fromkeys(METRICS, Assessment("not_applicable"))
-    result["14"] = _alert_receipts([row for row in incident_rows if not row["trial"]], receipts,
-                                   config["max_alert_delay_sec"], now)
-    trial_alerts = _alert_receipts([row for row in incident_rows if row["trial"]], receipts, config["max_alert_delay_sec"], now)
+    result["14"] = _alert_receipts([row for row in incident_rows if not row["trial"]], receipts)
+    trial_alerts = _alert_receipts([row for row in incident_rows if row["trial"]], receipts)
     day_info = {"date": day.isoformat(), "scheduled": scheduled, "trade_run_id": trade_id,
                 "traded": bool(fills), "metrics": result, "trial_alerts": trial_alerts,
                 "evidence": {"run_ids": [row["run_id"] for row in runs],

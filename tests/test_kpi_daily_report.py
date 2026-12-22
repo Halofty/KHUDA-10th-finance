@@ -29,7 +29,7 @@ TIMES = {"order_start": "15:00", "order_end": "15:10", "pre_close_start": "15:16
 def configuration():
     config = kpi_report.load_config(kpi_report.DEFAULT_CONFIG)
     config["times"] = {**TIMES, "signal_due": "15:01"}
-    config.update(max_quote_age_sec=30, max_alert_delay_sec=60, portfolio_cash_field="dnca_tot_amt")
+    config.update(max_quote_age_sec=30, portfolio_cash_field="dnca_tot_amt")
     return config
 
 
@@ -167,6 +167,29 @@ def test_weight_error_is_half_the_total_absolute_difference():
         report = build_report(connection, "paper", DAY, DAY, configuration(), now=at(DAY, 16, 0))
     assert report["metrics"]["10"]["value"] == 40 and report["metrics"]["10"]["status"] == "fail"
 
+
+def test_alert_receipt_has_no_deadline():
+    with closing(db.connect(":memory:")) as connection:
+        seed_round(connection, DAY)
+        add_event(connection, "incident", "late", at(DAY, 15, 5))
+        add_event(connection, "slack_received", "late", at(DAY, 15, 55))  # 50분 뒤라도 받은 기록이 있으면 수신
+        add_event(connection, "incident", "lost", at(DAY, 15, 6))          # 받은 기록이 없으면 미수신
+        report = build_report(connection, "paper", DAY, DAY, configuration(), now=at(DAY, 16, 0))
+    metric = report["metrics"]["14"]
+    assert (metric["numerator"], metric["denominator"], metric["status"]) == (1, 2, "fail")
+
+
+def test_unset_quote_age_is_shown_only_when_metric_04_is_unmeasurable():
+    with closing(db.connect(":memory:")) as connection:
+        seed_round(connection, DAY)
+        config = {**configuration(), "max_quote_age_sec": None}
+        etf = build_report(connection, "paper", DAY, DAY, config, now=at(DAY, 16, 0))
+        connection.execute("UPDATE kpi_order_checks SET inputs=json_set(inputs, '$.etf', json('false'), '$.nav', NULL)")
+        stock = build_report(connection, "paper", DAY, DAY, config, now=at(DAY, 16, 0))
+    line = "미설정 (config/kpi.yaml, 04 측정 불가 원인): 시세 유효시간"
+    assert line in kpi_report._slack_summary(etf, etf["days"][0])           # ETF 주문: 04 측정 불가 → 표시
+    assert "미설정" not in kpi_report._slack_summary(stock, stock["days"][0])  # 주식만: 04 해당 없음 → 표시 안 함
+
 def test_week_end_slack_adds_weekly_totals(tmp_path):
     path, friday = tmp_path / "operations-paper.sqlite3", DAY + timedelta(days=4)
     with closing(db.connect(path)) as connection:
@@ -239,7 +262,7 @@ def test_cli_json_and_save_only_changed_results(tmp_path, capsys):
     assert kpi_events.main(["incident", "incident-1", "--at", at(DAY, 15, 0).isoformat(), "--db", str(path)]) == 0
     assert kpi_report.main(args) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["metrics"]["14"]["status"] == "unmeasurable"
+    assert report["metrics"]["14"]["status"] == "fail"  # 수신 기록이 없는 장애는 기한과 상관없이 미수신
     with closing(db.connect(path)) as connection:
         assert [row[0] for row in connection.execute("SELECT revision FROM kpi_report_revisions ORDER BY revision")] == [1, 2]
 

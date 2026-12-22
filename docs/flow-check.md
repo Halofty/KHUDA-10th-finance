@@ -365,7 +365,7 @@ python jobs/rebalance.py --env paper --mode settle    # 실전은 --env live --c
   uv run --env-file .env python -m jobs.daily --env paper --capture pre-close
   ```
 
-- 예정 회차, STOP 생성·해제, 운영 개입, 장애 시험, Slack 채널 수신 및 순입고는 `jobs.kpi_events`에 기록한다. 같은 장애의 `incident`와 `slack_received`에는 같은 식별자를 쓰며, 시험에서 발생한 사건은 `--trial`을 붙인다. 예약 실행(`jobs.rebalance`, `jobs.daily`)이 `error`·`mismatch` 알림을 보내면 `incident`가 자동으로 남고 알림 끝에 `(장애 기록 <식별자>)`가 붙는다. 운영자는 Slack에서 본 시각을 그 식별자로 `slack_received`에 기록한다 (12/22 추가). 모의·실전 원자료는 운용에 사용하는 각 DB에 기록한다.
+- 예정 회차, STOP 생성·해제, 운영 개입, 장애 시험, Slack 채널 수신 및 순입고는 `jobs.kpi_events`에 기록한다. 같은 장애의 `incident`와 `slack_received`에는 같은 식별자를 쓰며, 시험에서 발생한 사건은 `--trial`을 붙인다. 예약 실행(`jobs.rebalance`, `jobs.daily`)이 `error`·`mismatch` 알림을 보내면 `incident`가 자동으로 남고 알림 끝에 `(장애 기록 <식별자>)`가 붙는다. Slack이 알림을 받으면 같은 식별자로 `slack_received`도 자동으로 남고, KPI 14는 기한 없이 수신 여부만 본다 (12/22 추가). 모의·실전 원자료는 운용에 사용하는 각 DB에 기록한다.
 
   ```bash
   uv run python -m jobs.kpi_events scheduled week-1 --at 2026-12-21T15:00:00+09:00
