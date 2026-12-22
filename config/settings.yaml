@@ -58,4 +58,4 @@ execution:
   # max_nav_gap은 적지 않는다 (일반 주식에는 iNAV가 없다). 보유 ETF를 팔 때는 기본 0.5%로 검사한다
 notify:
   channel: slack           # .env에 SLACK_WEBHOOK_URL이 없으면 화면(journald)으로만 나간다
-  "on": [plan, order, fill, error, mismatch, skip, daily_report, run_report, log]
+  "on": [plan, order, fill, error, mismatch, skip, daily_report, run_report, log, kpi_report]
