@@ -6,14 +6,13 @@ thresholds:
   weight_error_pp: 2
   unattended_streak: 3
 
-# deploy/systemd의 예약 시각(12:30 주문, 12:46 정리, 12:48:30 조회, 13:10 점검)과 같이 움직인다. 예약을 옮기면 같이 고친다.
-# 12:30 기준은 12/22 모의 시험용 임시 시각이다 (원래 15:00 / 15:10 / 15:16 / 15:20 / 15:40).
+# deploy/systemd의 예약 시각(15:00 주문, 15:16 정리, 15:18:30 조회, 15:40 점검)과 같이 움직인다. 예약을 옮기면 같이 고친다.
 times:
-  order_start: "12:30"
-  order_end: "12:40"
-  pre_close_start: "12:46"
-  pre_close_end: "12:50"
-  daily_start: "13:10"
+  order_start: "15:00"
+  order_end: "15:10"
+  pre_close_start: "15:16"
+  pre_close_end: "15:20"
+  daily_start: "15:40"
   signal_due: null  # 비우면 11번은 신호·계획이 저장됐는지만 본다. 정하면 이 시각까지 저장됐는지도 본다
 
 # 운영팀이 시세 유효 시간과 알림 기한을 확정하면 초 단위로 입력한다.
