@@ -539,7 +539,8 @@ class _Run:
             if quantity is None:
                 order_id = db.record_order_request(self.connection, plan["plan_id"], self.now())
             else:
-                prior_order_id = db.orders_for_plan(self.connection, plan["plan_id"])[-1]["id"]
+                # 앞 주문 = 마지막 신규 주문 (모의 계좌는 그 뒤에 우리 취소 요청이 있다)
+                prior_order_id = [o for o in db.orders_for_plan(self.connection, plan["plan_id"]) if o["kind"] != "cancel"][-1]["id"]
                 order_id = db.record_ioc_reorder_request(self.connection, plan["plan_id"], self.now(), quantity)
         self.rejected_reorders.pop(plan["ticker"], None)  # 거절 후 재실행 허용은 이번 계획의 최초 신규 주문에만 사용한다.
         if not self.retry_ready():
