@@ -137,10 +137,17 @@ def _position_check(observations, events, daily_start):
     return _number_count(sum(expected.get(t, 0) != holdings.get(t, 0) for t in expected.keys() | holdings.keys()))
 
 
+def _ours(row, kinds):
+    # 증권사 주문 목록 중 우리 DB의 주문과 그 정정·취소만 본다. 계좌에서 직접 낸 주문이나 같은 계좌의 다른 주문은 뺀다.
+    # 번호를 못 받은 우리 요청은 아래 DB 쪽 검사(observed_at)와 _fill_evidence의 접수 확인이 따로 잡는다.
+    return row.get("order_no") in kinds or row.get("orig_order_no") in kinds
+
+
 def _open_orders(rows, orders, observed_at=None):
     if rows is None:
         return None, None
     kinds = {row["order_no"]: row["kind"] for row in orders if row["order_no"]}
+    rows = [row for row in rows if _ours(row, kinds)]
     successors = {}
     for row in rows:
         kind = row.get("order_kind") or kinds.get(row.get("order_no"))
@@ -187,7 +194,7 @@ def _remaining_shares(rows, orders):
     if rows is None:
         return None
     kinds = {row["order_no"]: row["kind"] for row in orders if row["order_no"]}
-    return sum(row["remaining_qty"] for row in rows if integer(row.get("remaining_qty"), 1)
+    return sum(row["remaining_qty"] for row in rows if integer(row.get("remaining_qty"), 1) and _ours(row, kinds)
                and (row.get("order_kind") or kinds.get(row.get("order_no"))) != "cancel")
 
 
@@ -545,8 +552,11 @@ def _daily_report(connection, day, environment, config, events, now):
         if missing_or_unknown is not None and kpi_duplicates.value == 0:
             result["01"] = Assessment(missing_or_unknown)
         elif kpi_duplicates.value == 0 and closing is not None:
+            # DB에 없는 증권사 주문은 번호 없이 끝난 우리 요청(응답 유실 뒤 미접수 처리)일 때만 중복일 수 있다.
+            # 그런 요청이 없으면 직접 낸 주문이나 같은 계좌의 다른 주문이다
             known_numbers = {row["order_no"] for row in orders if row["order_no"]}
-            if any(row.get("order_no") not in known_numbers and row.get("order_kind") != "cancel" for row in closing):
+            unnumbered = any(row["order_no"] is None and row["kind"] != "cancel" for row in orders)
+            if unnumbered and any(row.get("order_no") not in known_numbers and row.get("order_kind") != "cancel" for row in closing):
                 result["01"] = Assessment("unmeasurable")
         result["04"] = _nav_checks(dispatch_rows, Decimal(str(thresholds["nav_gap"])), config["max_quote_age_sec"])
         result["05"] = _approval_checks(dispatch_rows)

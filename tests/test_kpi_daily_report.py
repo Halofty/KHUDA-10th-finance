@@ -143,6 +143,22 @@ def test_order_above_the_planned_quantity_fails_and_saved_plan_passes_without_de
         report = build_report(connection, "paper", DAY, DAY, config, now=at(DAY, 16, 0))
     assert report["metrics"]["05"]["status"] == "fail" and report["metrics"]["05"]["value"] == 2
 
+
+def test_orders_placed_outside_the_system_do_not_hold_back_fill_metrics():
+    # 12/22: 계좌에서 직접 낸 385590 매도와 그 정정이 03을 미달, 01·07·08·09를 잠정으로 만들었다
+    manual = [dict(order_no="9001", orig_order_no="", ticker="385590", side="sell", qty=5, remaining_qty=5, filled_qty=0,
+                   filled_amt=0, cancelled_qty=0, rejected_qty=0),
+              dict(order_no="9002", orig_order_no="9001", ticker="385590", side="sell", qty=5, remaining_qty=0, filled_qty=0,
+                   filled_amt=0, cancelled_qty=0, rejected_qty=0)]
+    with closing(db.connect(":memory:")) as connection:
+        seed_round(connection, DAY)
+        connection.execute("UPDATE kpi_observations SET payload=json_insert(payload, '$[#]', json(?), '$[#]', json(?)) "
+                           "WHERE kind='orders'", [json.dumps(row) for row in manual])
+        report = build_report(connection, "paper", DAY, DAY, configuration(), now=at(DAY, 16, 0))
+    assert {key: report["metrics"][key]["status"] for key in ("01", "03", "07", "08", "09")} == dict.fromkeys(
+        ("01", "03", "07", "08", "09"), "pass")
+    assert report["days"][0]["pre_close"]["remaining_qty"] == 0
+
 def test_week_end_slack_adds_weekly_totals(tmp_path):
     path, friday = tmp_path / "operations-paper.sqlite3", DAY + timedelta(days=4)
     with closing(db.connect(path)) as connection:
