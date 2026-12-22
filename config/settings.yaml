@@ -15,7 +15,7 @@
 #   전략을 바꿀 때는 jobs/backtest.py로 검증한 뒤 이 항목을 고쳐 커밋한다.
 # - execution: 체결 정책 — 전략팀 요구사항 명세 8-3, 8-8 참고
 #     order_type: ioc_limit               # ioc_limit(IOC지정가: 바로 체결, 잔량 자동 취소) | best_limit(최유리지정가) | market(시장가)
-#     limit_band: 0.01                    # ioc_limit 전용. 매수는 현재가 +1%, 매도는 -1%까지만 체결 (호가 단위에 맞춤)
+#     limit_band: 0.02                    # ioc_limit 전용. 매수는 현재가 +2%, 매도는 -2%까지만 체결 (호가 단위에 맞춤)
 #                                         # 모의 계좌(--env paper)에서는 같은 단가의 지정가로 나가고 잔량은 fill_wait_sec 뒤 취소한다
 #     fill_wait_sec: 30                   # 체결 결과가 조회될 때까지 기다리는 시간(초). best_limit은 180
 #     on_unfilled: cancel                 # ioc_limit은 cancel만. best_limit은 reprice(정정 후 재주문)·keep(유지)도 가능
@@ -49,8 +49,8 @@ strategy:
   params: {lookback: 20, top_n: 5, invested: 1.0, rebalance: daily}
   version: momentum-20-5-1-daily-v1   # params를 바꾸면 전략이 내는 버전과 달라져 TARGETS_INVALID로 멈춘다
 execution:
-  order_type: ioc_limit    # 모의에서는 같은 단가의 지정가로 나가고 잔량은 fill_wait_sec 뒤 취소한다
-  limit_band: 0.01
+  order_type: ioc_limit    # 모의에서는 같은 단가의 지정가로 나가고 잔량은 fill_wait_sec 뒤 취소한 다음 실전처럼 재주문한다
+  limit_band: 0.02         # 12/22 1%에서 변경. 매수 단가만큼 현금을 남기므로 약 2%는 현금으로 남는다
   fill_wait_sec: 30
   on_unfilled: cancel
   max_retries: 0
