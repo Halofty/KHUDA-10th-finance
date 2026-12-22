@@ -129,6 +129,32 @@ def test_all_fifteen_metrics_are_read_from_sqlite():
     assert report["trial_alerts"]["denominator"] == report["metrics"]["14"]["denominator"] == 1
 
 
+def test_stock_orders_are_not_inav_checks():
+    with closing(db.connect(":memory:")) as connection:
+        seed_round(connection, DAY)
+        connection.execute("UPDATE kpi_order_checks SET inputs=json_set(inputs, '$.etf', json('false'), '$.nav', NULL)")
+        report = build_report(connection, "paper", DAY, DAY, configuration(), now=at(DAY, 16, 0))
+    assert report["metrics"]["04"]["status"] == "not_applicable"  # 주식 주문은 iNAV가 없어 위반으로 세지 않는다
+    assert report["metrics"]["05"]["denominator"] == report["metrics"]["01"]["denominator"] == 2
+
+
+def test_week_end_slack_adds_weekly_totals(tmp_path):
+    path, friday = tmp_path / "operations-paper.sqlite3", DAY + timedelta(days=4)
+    with closing(db.connect(path)) as connection:
+        seed_round(connection, DAY)
+        seed_round(connection, friday)
+    messages = []
+    notifier = Notifier({"channel": "slack", "on": ["kpi_report"]},
+                        environ={"SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/fake"},
+                        post=lambda url, *, json, **kw: messages.append(json["text"]) or SimpleNamespace(status_code=200))
+    config = tmp_path / "kpi.yaml"
+    config.write_text(yaml.safe_dump({**yaml.safe_load(kpi_report.DEFAULT_CONFIG.read_text(encoding="utf-8")), "times": TIMES}),
+                      encoding="utf-8")
+    kpi_report.publish_after_daily(path, "paper", f"{friday}:daily", notifier, config_path=config, now=at(friday, 16, 0))
+    assert f"[주간 {DAY}~{friday}]" in messages[0] and "01 중복 전송: 0 / 4건 (통과)" in messages[0]
+    assert "15 무인 실행: 최장 2회 · 성공 2/2회" in messages[0] and "[전체" not in messages[0]
+
+
 def test_period_uses_totals_and_does_not_credit_missing_scheduled_round():
     other = DAY + timedelta(days=7)
     with closing(db.connect(":memory:")) as connection:
@@ -209,7 +235,10 @@ def test_daily_slack_report_is_saved_before_post_and_skips_identical_revision(tm
     for _ in range(2):
         kpi_report.publish_after_daily(path, "paper", f"{DAY}:daily", notifier, config_path=config, now=at(DAY, 16, 0))
     assert len(messages) == 1 and f"[kpi_report] {DAY}" in messages[0]
-    assert "목표 체결 완료율 100.00%" in messages[0]
+    # KPI 표에 옮겨 적는 형태: 15개 지표 한 줄씩
+    assert "01 중복 전송: 0 / 2건 (통과)" in messages[0] and "03 미체결 확인: 0주 / 0건 (통과)" in messages[0]
+    assert "09 목표 주문 완료율: 100.0% (통과)" in messages[0] and "15 무인 실행: 성공 · 1회" in messages[0]
+    assert "[주간" not in messages[0]  # 월요일은 그 주의 마지막 거래일이 아니다
     with closing(db.connect(path)) as connection:
         payload = json.loads(connection.execute("SELECT payload FROM kpi_report_revisions").fetchone()[0])
     assert payload["days"][0]["metrics"]["15"]["status"] == "pass"
