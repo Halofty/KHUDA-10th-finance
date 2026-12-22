@@ -159,6 +159,14 @@ def test_orders_placed_outside_the_system_do_not_hold_back_fill_metrics():
         ("01", "03", "07", "08", "09"), "pass")
     assert report["days"][0]["pre_close"]["remaining_qty"] == 0
 
+
+def test_weight_error_is_half_the_total_absolute_difference():
+    # 목표 10주 중 6주만 사면 주식 60%·현금 40%. 계획(주식 100%)에서 40%p가 현금으로 옮겨 갔다 (절댓값 합 80의 절반)
+    with closing(db.connect(":memory:")) as connection:
+        seed_round(connection, DAY, quantity=10, bought=6)
+        report = build_report(connection, "paper", DAY, DAY, configuration(), now=at(DAY, 16, 0))
+    assert report["metrics"]["10"]["value"] == 40 and report["metrics"]["10"]["status"] == "fail"
+
 def test_week_end_slack_adds_weekly_totals(tmp_path):
     path, friday = tmp_path / "operations-paper.sqlite3", DAY + timedelta(days=4)
     with closing(db.connect(path)) as connection:
