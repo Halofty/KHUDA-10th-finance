@@ -247,6 +247,10 @@ def _run_daily_job(args, settings, path, notify, started, run_id):
                               None if ok else "KPI_CAPTURE_INCOMPLETE")
                 return 0 if ok else 1
             scheduled = scheduled_today(day, settings)
+            if scheduled:  # 예정 시각은 KPI 설정의 주문 시작 시각
+                order_start = yaml.safe_load(args.kpi_config.read_text(encoding="utf-8"))["times"]["order_start"]
+                with db.transaction(connection):
+                    kpi.record_schedule(connection, args.env, day, datetime.fromisoformat(f"{day}T{order_start}+09:00"), started)
             # KIS가 응답하지 않는 날에도 실행 누락은 먼저 알린다.
             runs = check_runs(connection, day, scheduled, notify)
             expected, baseline_at = position_baseline(connection)
