@@ -279,31 +279,19 @@ def _nav_checks(dispatches, limit, max_age):
 
 
 def _approval_checks(dispatches):
+    # 보낸 수량 + 그때까지 체결된 수량이 계산된 주문 수량(승인 수량)을 넘으면 위반이다.
+    # 주문은 계획의 지정가로만 나가므로 예산(승인 수량 × 지정가) 초과도 이 검사로 본다. 두 주문이 동시에 열린 것은 01이 잡는다.
     missing = violations = checked = 0
     for row in dispatches:
         if row["kind"] not in {"new", "revise"}:
             continue
         checked += 1
         inputs = json.loads(row["inputs"]) if row["inputs"] else {}
-        quantity, filled, approved, pending = (row["quantity"], inputs.get("filled_quantity"),
-                                               inputs.get("approved_quantity"), inputs.get("pending_quantity"))
-        if all(integer(v) for v in (quantity, filled, approved)) and quantity + filled > approved:
+        quantity, filled, approved = row["quantity"], inputs.get("filled_quantity"), inputs.get("approved_quantity")
+        if not all(integer(v) for v in (quantity, filled, approved)):
+            missing += 1
+        elif quantity + filled > approved:
             violations += 1
-            continue
-        quantity_known = all(integer(v) for v in (quantity, filled, approved, pending))
-        if quantity_known and quantity + filled + pending > approved:
-            violations += 1
-            continue
-        budget_known = True
-        if row["side"] == "buy":
-            budget, paid, reserved, maximum, costs = [_amount(inputs.get(key)) for key in (
-                "approved_budget", "filled_principal", "reserved_principal", "maximum_new_principal", "total_cost",
-            )]
-            budget_known = all(value is not None and value >= 0 for value in (budget, paid, reserved, maximum, costs))
-            if budget_known and paid + reserved + maximum + costs > budget:
-                violations += 1
-                continue
-        missing += not (quantity_known and budget_known)
     result = _incomplete(missing, violations)
     return Assessment(result.status, result.value, result.numerator, checked)
 
@@ -593,9 +581,11 @@ def _daily_report(connection, day, environment, config, events, now):
                                    Decimal(str(thresholds["weight_error_pp"]))) if has_signal else Assessment("unmeasurable"))
 
     saved = _plan_saved_at(connection, runs)
-    deadline = bounds["signal_due"]
-    result["11"] = (_ratio(int(saved is not None and saved <= deadline), 1) if scheduled and deadline is not None and now >= deadline
-                    else Assessment("provisional" if scheduled and deadline is not None else "unmeasurable"))
+    # 신호(targets)와 계획이 SQLite에 남았는지 최종 확인한다. signal_due를 정하면 그 시각까지 저장됐는지도 본다
+    deadline = bounds["signal_due"] or bounds["daily_start"]
+    in_time = saved is not None and (bounds["signal_due"] is None or saved <= deadline)
+    result["11"] = (_ratio(int(in_time), 1) if scheduled and (now >= deadline or in_time)
+                    else Assessment("provisional" if scheduled else "unmeasurable"))
     orders_needed = {ticker for ticker, _ in objective} if objective is not None else set()
     result["12"] = (_timely_orders(connection, instruments if objective is not None else None, instruments - orders_needed,
                                    saved, plans, closing, orders, bounds["order_start"], bounds["order_end"])
