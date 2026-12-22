@@ -1451,7 +1451,7 @@ def test_ioc_limit_plan_without_price_is_blocked_before_any_order(flow):
 
 
 def test_paper_account_limit_order_is_cancelled_after_the_wait_and_the_run_goes_on(flow, monkeypatch):
-    """모의 계좌는 ioc_limit을 지정가로 보내 잔량이 남는다(KisBroker.place). 대기 뒤 취소하고 다음 종목으로 넘어간다."""
+    """실전 대역(env 없음)에서 지정가가 남으면: 대기 뒤 취소하고 다음 종목으로 넘어간다. 거래소 자동 취소가 아니라 재주문하지 않는다."""
     monkeypatch.setattr(KisDouble, "place", lambda self, ticker, side, qty, order_type, price=0: self._new(ticker, side, qty))
     run = flow(cash=1_200_000, held={LOSER: 5}, fill=lambda n, qty: qty // 2 if n == 1 else qty, execution={**IOC, "fill_wait_sec": 30})
     assert run.status == "ok" and run.elapsed == timedelta(seconds=30) and run.broker.open_qty() == 0
@@ -1459,3 +1459,24 @@ def test_paper_account_limit_order_is_cancelled_after_the_wait_and_the_run_goes_
         ("sell", 5, 2, 3), ("buy", 47, 47, 0), ("buy", 113, 113, 0)]  # 취소한 잔량은 다시 주문하지 않는다
     assert run.query("SELECT kind, status FROM orders ORDER BY id") == [
         ("new", "accepted"), ("cancel", "accepted"), ("new", "accepted"), ("new", "accepted")]
+
+
+def test_paper_account_reorders_the_cancelled_remainder_like_ioc(flow, monkeypatch):
+    """모의 계좌(env=demo)는 ioc_limit을 같은 단가의 지정가로 낸다. 대기 뒤 취소한 잔량을 실전 IOC 자동 취소처럼 재주문한다."""
+    monkeypatch.setattr(KisDouble, "env", "demo", raising=False)
+    monkeypatch.setattr(KisDouble, "place", lambda self, ticker, side, qty, order_type, price=0:
+                        self._new(ticker, side, qty) and self.orders[f"N{len(self.orders)}"].update(limit_price=price)
+                        or {"order_no": f"N{len(self.orders)}", "org_no": "91252"})
+    run = flow(cash=1_200_000, held={LOSER: 5}, fill=lambda n, qty: [2, 1][n - 1] if n <= 2 else qty,
+               execution={**IOC, "fill_wait_sec": 30})
+    assert run.status == "ok", run.reason
+    sells = [o for o in run.broker.orders.values() if o["side"] == "sell"]
+    # 5주 중 2주 → 30초 뒤 취소 3주 → 10초 뒤 같은 단가로 3주 → 1주 → 취소 2주 → 다시 2주 전량
+    assert [(o["qty"], o["filled_qty"], o["cancelled_qty"]) for o in sells] == [(5, 2, 3), (3, 1, 2), (2, 2, 0)]
+    assert len({o["limit_price"] for o in sells}) == 1 and run.broker.held.get(LOSER, 0) == 0
+    assert run.query("SELECT reason FROM kpi_order_dispatches d JOIN orders o ON o.id=d.order_id "
+                     "JOIN order_plans p USING(plan_id) WHERE p.side='sell' ORDER BY d.dispatch_id") == [
+        ("initial",), ("ioc_remainder",), ("ioc_remainder",)]
+    # 재주문의 앞 주문은 직전 신규 주문이다 (사이의 취소 요청이 아니다). KPI 01이 중복 전송으로 세지 않는다
+    news = run.query("SELECT o.id FROM orders o JOIN order_plans p USING(plan_id) WHERE p.side='sell' AND o.kind='new' ORDER BY o.id")
+    assert run.query("SELECT prior_order_id FROM kpi_order_dispatches WHERE reason='ioc_remainder' ORDER BY dispatch_id") == news[:2]

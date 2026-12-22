@@ -14,6 +14,7 @@
 # - place(ticker, side, qty, order_type): 현금 주문 → {order_no, org_no}
 #     order_type: best_limit(최유리지정가) | market(시장가)는 단가 "0", ioc_limit(IOC지정가)은 단가(price)를 넣는다
 #     모의 계좌(demo)에서는 ioc_limit을 같은 단가의 지정가(00)로 보낸다. 잔량이 남으므로 호출자(fill_tracker)가 취소한다
+#     취소한 잔량은 실전의 IOC 자동 취소처럼 같은 단가로 재주문된다 (jobs/rebalance.py)
 #     KisUnknown이면 접수됐을 수 있음 → 호출자가 unknown으로 기록하고 find_orders로 확인 (재전송 금지)
 # - fills(order_no): 당일 주문 한 건의 상태 → {주문·체결·잔량·취소·거부 수량, 체결 금액}. 아직 안 보이면 None
 # - find_orders(ticker, side, day): 해당 거래일(date 또는 YYYYMMDD, 기본 당일)의 종목·매매구분 주문 전부 (정리 및 복원용)

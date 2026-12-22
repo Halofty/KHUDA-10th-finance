@@ -74,11 +74,6 @@ def seed_round(connection, day, quantity=10, bought=None):
             connection, plan, stamp, "new", [], {"price": 10000, "nav": 10000,
             "price_updated_at": stamp, "nav_updated_at": stamp}, cash=quantity * 10000, sellable=quantity, filled=0,
         )
-        connection.execute(
-            "UPDATE kpi_order_checks SET inputs=json_set(inputs, '$.pending_quantity', 0, '$.approved_budget', ?, "
-            "'$.filled_principal', 0, '$.reserved_principal', 0, '$.maximum_new_principal', ?, '$.total_cost', 0) WHERE check_id=?",
-            (quantity * 10000, quantity * 10000, check),
-        )
         number = str(sequence)
         with db.transaction(connection):
             order = db.record_order_request(connection, plan["plan_id"], stamp)
@@ -137,6 +132,16 @@ def test_stock_orders_are_not_inav_checks():
     assert report["metrics"]["04"]["status"] == "not_applicable"  # 주식 주문은 iNAV가 없어 위반으로 세지 않는다
     assert report["metrics"]["05"]["denominator"] == report["metrics"]["01"]["denominator"] == 2
 
+
+
+def test_order_above_the_planned_quantity_fails_and_saved_plan_passes_without_deadline():
+    with closing(db.connect(":memory:")) as connection:
+        seed_round(connection, DAY)
+        config = {**configuration(), "times": TIMES}  # signal_due 없음: 11은 신호·계획 저장 여부만 본다
+        assert build_report(connection, "paper", DAY, DAY, config, now=at(DAY, 16, 0))["metrics"]["11"]["value"] == 100
+        connection.execute("UPDATE kpi_order_checks SET inputs=json_set(inputs, '$.approved_quantity', 1)")
+        report = build_report(connection, "paper", DAY, DAY, config, now=at(DAY, 16, 0))
+    assert report["metrics"]["05"]["status"] == "fail" and report["metrics"]["05"]["value"] == 2
 
 def test_week_end_slack_adds_weekly_totals(tmp_path):
     path, friday = tmp_path / "operations-paper.sqlite3", DAY + timedelta(days=4)

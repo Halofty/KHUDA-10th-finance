@@ -9,6 +9,8 @@
 # - deadline(15:10)이 지나면 더 정정하지 않고 취소한다. 15:20 종가 동시호가에 걸리지 않게
 # - on_unfilled: reprice(정정, 기본) | cancel(정정 없이 바로 취소) | keep(잔량 그대로 두고 끝)
 # - ioc_limit(IOC지정가)은 거래소의 잔량 자동 취소가 확인되면 종료하며, 실행부에 확인된 취소·거절 수량을 돌려준다
+#   모의 계좌(broker.env == "demo")는 같은 단가의 지정가로 나가므로, 기다린 뒤 우리가 취소한 잔량을 자동 취소와 같이 돌려준다
+#   (실행부가 실전처럼 잔량을 재주문한다)
 #
 # 구조
 # - track(broker, connection, plan_id, order_id, order_no, policy, deadline, may_revise): rebalance가 new 주문 접수 뒤 부른다
@@ -217,9 +219,10 @@ def _track(broker, connection, plan_id, order_id, policy, deadline, orders, cloc
         if _request(connection, broker, plan_id, "cancel", current, clock(), None) == "unknown":
             return report(False)
         # 취소 뒤(거절이면 그 사이 전량 체결됐을 수 있음): 끝난 것이 확인될 때까지
+        paper_ioc = getattr(broker, "env", None) == "demo"  # 모의의 지정가 취소 = 실전 IOC의 자동 취소
         for _ in range(CANCEL_CONFIRM_POLLS):
             if (status := poll(current)) is not None and _closed(status):
-                return report(True, terminal=status)
+                return report(True, terminal=status, auto_cancelled=paper_ioc)
             sleep(POLL_SEC)
         return report(False)
 

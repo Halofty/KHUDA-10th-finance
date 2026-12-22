@@ -122,8 +122,7 @@ def _slack_summary(report, today, periods=()):
     for title, period in periods:
         lines += _period_lines(title, period)
     config = report["config"]
-    unset = [name for name, value in (("계획 생성 마감 시각", config["times"]["signal_due"]),
-                                      ("시세 유효시간", config["max_quote_age_sec"]),
+    unset = [name for name, value in (("시세 유효시간", config["max_quote_age_sec"]),
                                       ("알림 수신 기한", config["max_alert_delay_sec"])) if value is None]
     if unset:
         lines.append(f"미설정 (config/kpi.yaml, 측정 불가 원인): {' · '.join(unset)}")

@@ -222,9 +222,11 @@ def record_ioc_reorder_request(connection, plan_id: str, requested_at: datetime,
         (plan_id,),
     ).fetchone()
     orders = orders_for_plan(connection, plan_id)
-    if (plan is None or plan["limit_price"] is None or not orders
-            or orders[-1]["kind"] != "new" or orders[-1]["status"] != "accepted"
-            or orders[-1]["broker_rejected"]
+    # 모의 계좌는 지정가를 우리가 취소한 뒤 재주문하므로 마지막 요청이 취소일 수 있다. 취소 앞의 신규 주문을 본다
+    sent = [o for o in orders if o["kind"] != "cancel"]
+    if (plan is None or plan["limit_price"] is None or not sent
+            or sent[-1]["kind"] != "new" or sent[-1]["status"] != "accepted"
+            or sent[-1]["broker_rejected"]
             or any(o["status"] in ("requested", "unknown") for o in orders)
             or isinstance(quantity, bool) or not isinstance(quantity, Integral) or quantity <= 0
             or quantity != plan["quantity"] - filled_quantity_for_plan(connection, plan_id)):
