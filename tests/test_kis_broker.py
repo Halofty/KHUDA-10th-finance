@@ -181,3 +181,29 @@ def test_stock_quote_has_no_nav_and_order_price_follows_stock_ticks():
 
 def test_quote_without_nav_has_no_gap():
     assert _quote(nav="")["nav_gap"] is None
+
+
+def test_daily_order_list_reads_the_next_page_with_the_right_arguments(monkeypatch):
+    # 실제 vendor 함수를 가짜 KIS 응답 두 페이지로 돌린다. 고치기 전에는 두 번째 페이지에서 ValueError
+    import sys
+    from khuda_quant.kis.client import VENDOR_DIR
+
+    pages, sent = [("M", [{"odno": "1"}]), ("D", [{"odno": "2"}])], []
+
+    def url_fetch(api_url, tr_id, tr_cont, params):
+        sent.append(params)
+        cont, rows = pages.pop(0)
+        body = SimpleNamespace(output1=rows, output2={}, ctx_area_fk100="F", ctx_area_nk100="N")
+        return SimpleNamespace(isOK=lambda: True, getBody=lambda: body, getHeader=lambda: SimpleNamespace(tr_cont=cont))
+
+    monkeypatch.setitem(sys.modules, "kis_auth", SimpleNamespace(_url_fetch=url_fetch, smart_sleep=lambda: None))
+    monkeypatch.syspath_prepend(str(VENDOR_DIR))
+    monkeypatch.delitem(sys.modules, "inquire_daily_ccld", raising=False)
+    import inquire_daily_ccld as module
+
+    first = kis_broker._fix_ccld_next_page(module)
+    assert kis_broker._fix_ccld_next_page(module) is first  # 두 번 감싸지 않음
+    rows, _ = first(env_dv="demo", pd_dv="inner", cano="0", acnt_prdt_cd="01", inqr_strt_dt="20261222",
+                    inqr_end_dt="20261222", sll_buy_dvsn_cd="00", ccld_dvsn="00", inqr_dvsn="00", inqr_dvsn_3="00")
+    assert list(rows["odno"]) == ["1", "2"]
+    assert [(p["CCLD_DVSN"], p["PDNO"], p["CTX_AREA_NK100"]) for p in sent] == [("00", "", ""), ("00", "", "N")]

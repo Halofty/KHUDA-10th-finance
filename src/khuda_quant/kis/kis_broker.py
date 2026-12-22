@@ -1,7 +1,8 @@
 # Broker의 KIS 구현 (auth·주문·잔고·체결을 따로 나누지 않음: vendor가 이미 API별로 나뉘어 있음)
 # - 인자값은 open-trading-api의 chk_*.py 예시를 따른다
 # - 잔고 inquire_balance, 주문 가능 금액 inquire_psbl_order, 주문 order_cash, 정정·취소 order_rvsecncl
-# - 체결 조회 inquire_daily_ccld는 odno로 좁혀 한 페이지 안에서 (연속조회 버그 회피, 필요해지면 vendor 수정)
+# - 체결 조회 inquire_daily_ccld는 odno로 좁혀 한 페이지 안에서. 하루 전체 주문 조회(KPI)는 여러 페이지가 되므로
+#   vendor의 다음 페이지 호출 인자 순서 오류를 _fix_ccld_next_page로 바로잡는다 (vendor 파일은 그대로)
 #   주문번호가 없는 unknown 주문은 종목(PDNO)·매매구분으로 좁혀 당일 주문을 찾는다
 #
 # 구조
@@ -221,6 +222,20 @@ def _fetch_order_book(ticker):
     return response.getBody().output1 if response.isOK() else {}
 
 
+def _fix_ccld_next_page(module):
+    """vendor inquire_daily_ccld는 다음 페이지를 부를 때 pdno를 sll_buy_dvsn_cd 바로 뒤에 넘긴다(원래 자리는 inqr_dvsn_3 뒤).
+    그래서 하루 주문이 한 페이지를 넘으면 ValueError(ccld_dvsn is required)가 난다 (12/22 15:18·15:40 KPI 조회).
+    재귀 호출이 찾는 모듈 이름만 순서를 바로잡는 함수로 바꾸고, 첫 페이지 함수를 돌려준다."""
+    first = getattr(module.inquire_daily_ccld, "first_page", module.inquire_daily_ccld)
+
+    def next_page(*args):
+        return first(*args[:7], *args[8:11], args[7], *args[11:])
+
+    next_page.first_page = first  # KisBroker를 여러 번 만들어도 한 번만 감싼다
+    module.inquire_daily_ccld = next_page
+    return first
+
+
 class KisBroker:
     def __init__(self, env: str):
         self.env = env
@@ -228,14 +243,14 @@ class KisBroker:
         # vendor (connect가 sys.path에 넣음)
         from inquire_balance import inquire_balance
         from etf_inquire_price import inquire_price as etf_inquire_price
-        from inquire_daily_ccld import inquire_daily_ccld
+        import inquire_daily_ccld as daily_ccld
         from inquire_price import inquire_price
         from inquire_psbl_order import inquire_psbl_order
         from order_cash import order_cash
         from order_rvsecncl import order_rvsecncl
 
         self._inquire_balance = inquire_balance
-        self._inquire_daily_ccld = inquire_daily_ccld
+        self._inquire_daily_ccld = _fix_ccld_next_page(daily_ccld)
         self._etf_inquire_price = etf_inquire_price
         self._inquire_price = inquire_price
         self._inquire_psbl_order = inquire_psbl_order
