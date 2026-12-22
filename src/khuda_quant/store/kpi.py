@@ -1,9 +1,13 @@
 """KPI 집계에 쓰는 원자료를 운영 SQLite에 기록한다."""
 
 from collections.abc import Mapping
+from contextlib import closing
 from datetime import datetime
 import json
+import logging
 import math
+
+from khuda_quant.store import db
 
 
 def _json(value):
@@ -19,6 +23,22 @@ def number(value):
     except (TypeError, ValueError, OverflowError):
         return None
     return result if math.isfinite(result) else None
+
+
+def incident_recorder(path, environment):
+    """오류·잔고 불일치 알림을 보낼 때 KPI 14의 장애 기록을 남기는 함수. 받은 시각은 운영자가 같은 키로 기록한다
+    (python -m jobs.kpi_events slack_received <키> --at <받은 시각>). 기록에 실패해도 알림과 실행은 그대로 간다."""
+    def record(key, at):
+        try:
+            with closing(db.connect(path)) as connection:
+                connection.execute(
+                    "INSERT INTO kpi_operator_events (environment, event_key, kind, occurred_at, recorded_at, trial) "
+                    "VALUES (?, ?, 'incident', ?, ?, 0) ON CONFLICT DO NOTHING",
+                    (environment, key, at.isoformat(), datetime.now(at.tzinfo).isoformat()),
+                )
+        except Exception as error:
+            logging.warning("장애 기록 실패: %s", type(error).__name__)
+    return record
 
 
 def save_run_context(connection, run_id, day, environment, mode, settings, *, trigger=None):
