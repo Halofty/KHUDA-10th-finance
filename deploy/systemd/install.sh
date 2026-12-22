@@ -42,10 +42,13 @@ for name in ("rebalance.service", "rebalance.timer", "rebalance-settle.service",
                      "OnFailure=rebalance-settle.service", "TimeoutStopSec=300"}
             previous = rendered.replace(" --trigger scheduled", "")
             compatible.add("".join(line for line in previous.splitlines(keepends=True) if line.rstrip("\n") not in added))
-        # 이전 기본 unit도 갱신한다: 15:00 plan이던 것, 12/21 모의 시험 때 10:30 기준으로 옮겼던 것.
-        for new, old in (("--mode trade", "--mode plan"), ("15:00:00", "10:30:00"), ("15:16:00", "10:46:00"),
-                         ("15:18:30", "10:48:30"), ("15:40:00", "11:10:00")):
-            compatible |= {text.replace(new, old) for text in compatible}
+        # 이전 기본 unit도 갱신한다: 15:00 기준이던 것(plan 포함), 12/21 모의 시험 때 10:30 기준으로 옮겼던 것.
+        # 지금 기본은 12/22 모의 시험용 12:30 기준이다 (잠깐 쓴 12:00 기준도 갱신). 15:00으로 되돌릴 때는 new/old를 뒤집는다.
+        times = {"12:30:00": ("15:00:00", "10:30:00", "12:00:00"), "12:46:00": ("15:16:00", "10:46:00", "12:16:00"),
+                 "12:48:30": ("15:18:30", "10:48:30", "12:18:30"), "13:10:00": ("15:40:00", "11:10:00", "12:40:00")}
+        compatible |= {text.replace("--mode trade", "--mode plan") for text in compatible}
+        for new, olds in times.items():
+            compatible |= {text.replace(new, old) for text in compatible for old in olds}
         if existing not in compatible:
             raise SystemExit(f"기존 설정을 먼저 확인하세요: {destination}")
     units[destination] = rendered

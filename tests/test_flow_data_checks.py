@@ -297,6 +297,7 @@ def test_b9_market_closed(account, monkeypatch):
 def test_b9_after_holiday():
     assert daily.scheduled_today(date(2026, 3, 3))
     assert not daily.scheduled_today(date(2026, 3, 4))
+    assert daily.scheduled_today(date(2026, 3, 4), {"strategy": {"params": {"rebalance": "daily"}}})  # 주기가 daily면 매 거래일
 
 
 def test_b9_value_not_redacted(account):

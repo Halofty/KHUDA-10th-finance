@@ -3,7 +3,7 @@ Description=KHUDA weekly rebalance schedule
 
 [Timer]
 # 월요일 휴장 시 그 주 첫 거래일로 넘어가도록 ExecCondition과 함께 사용한다.
-OnCalendar=Mon..Fri *-*-* 15:00:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 12:30:00 Asia/Seoul
 AccuracySec=1s
 Persistent=false
 Unit=rebalance.service

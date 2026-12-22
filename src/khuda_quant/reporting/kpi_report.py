@@ -15,10 +15,9 @@ from .kpi import (Assessment, Dispatch, average_slippage, completion_rate, dupli
 
 KST = ZoneInfo("Asia/Seoul")
 METRICS = dict(zip((f"{i:02d}" for i in range(1, 16)), (
-    "중복 주문", "사후 잔고 불일치", "미체결·미확인 주문", "iNAV·시세 위반", "승인 수량·예산 위반", "STOP 위반",
-    "평균 슬리피지 (bp)", "매도 대금 확보율 (%)", "목표 주문 체결 완료율 (%)", "ETF·현금 비중 오차 (%p)",
-    "신호 생성 성공률 (%)", "주문 시간 내 처리율 (%)", "장애 복구 시험 성공률 (%)", "중요 알림 수신율 (%)",
-    "무인 리밸런싱 최장 연속 성공",
+    "중복 전송", "잔고 불일치", "미체결 확인", "시세 위반 전송", "수량·예산 초과", "STOP 중 전송",
+    "평균 슬리피지", "매도 대금 확보율", "목표 주문 완료율", "ETF·현금 비중 오차",
+    "신호·계획 저장", "시간 내 처리", "장애 복구 시험", "중요 알림 수신", "무인 실행",
 ), strict=True))
 SAFE_BLOCKS = frozenset({"NAV_GAP_LIMIT", "STOP_FILE", "TRADING_HALTED", "QUOTE_STALE", "QUOTE_INVALID",
                          "NAV_GAP_UNKNOWN", "TRADABILITY_UNKNOWN", "PRICE_LIMIT", "ORDER_PRICE_OUTSIDE_LIMITS",
@@ -183,6 +182,15 @@ def _open_orders(rows, orders, observed_at=None):
     return active, unknown
 
 
+def _remaining_shares(rows, orders):
+    """KIS 주문 조회에서 아직 체결도 취소도 안 된 주식 수. 취소 주문 행은 뺀다."""
+    if rows is None:
+        return None
+    kinds = {row["order_no"]: row["kind"] for row in orders if row["order_no"]}
+    return sum(row["remaining_qty"] for row in rows if integer(row.get("remaining_qty"), 1)
+               and (row.get("order_kind") or kinds.get(row.get("order_no"))) != "cancel")
+
+
 def _fill_evidence(closing_orders, orders, fills):
     if closing_orders is None:
         return "unmeasurable"
@@ -243,10 +251,13 @@ def _stop_intervals(events, start, until):
 
 
 def _nav_checks(dispatches, limit, max_age):
-    missing = violations = 0
+    missing = violations = checked = 0
     for row in dispatches:
         if row["kind"] not in {"new", "revise"}:
             continue
+        if row["inputs"] is not None and json.loads(row["inputs"]).get("etf") is False:
+            continue  # 일반 주식에는 iNAV가 없다
+        checked += 1
         if row["inputs"] is None:
             missing += 1
             continue
@@ -261,14 +272,18 @@ def _nav_checks(dispatches, limit, max_age):
             missing += 1
         elif any(not 0 <= (at - stamp).total_seconds() <= max_age for stamp in stamps):
             violations += 1
-    return _incomplete(missing, violations)
+    if not checked:
+        return Assessment("not_applicable")
+    result = _incomplete(missing, violations)
+    return Assessment(result.status, result.value, result.numerator, checked)
 
 
 def _approval_checks(dispatches):
-    missing = violations = 0
+    missing = violations = checked = 0
     for row in dispatches:
         if row["kind"] not in {"new", "revise"}:
             continue
+        checked += 1
         inputs = json.loads(row["inputs"]) if row["inputs"] else {}
         quantity, filled, approved, pending = (row["quantity"], inputs.get("filled_quantity"),
                                                inputs.get("approved_quantity"), inputs.get("pending_quantity"))
@@ -289,7 +304,8 @@ def _approval_checks(dispatches):
                 violations += 1
                 continue
         missing += not (quantity_known and budget_known)
-    return _incomplete(missing, violations)
+    result = _incomplete(missing, violations)
+    return Assessment(result.status, result.value, result.numerator, checked)
 
 
 def _objective(connection, run_id, starting):
@@ -518,8 +534,10 @@ def _daily_report(connection, day, environment, config, events, now):
     else:
         result["03"] = _number_count(0)
     day_info["pre_close"] = {"active_orders": pre_active, "unconfirmed_orders": pre_unknown,
+                             "remaining_qty": _remaining_shares(_payload(pre_close), orders),
                              "observation_id": pre_close["observation_id"] if pre_close else None}
     day_info["daily_orders"] = {"active_orders": close_active, "unconfirmed_orders": close_unknown,
+                               "remaining_qty": _remaining_shares(closing, orders),
                                "observation_id": daily_orders["observation_id"] if daily_orders else None}
     if not scheduled and trade is None:
         return day_info
@@ -629,7 +647,9 @@ def _merge(metric, values, config):
         minimum = {"08": thresholds["sell_proceeds_pct"], "09": thresholds["completion_pct"]}.get(metric, 100)
         result = _ratio(sum(value.numerator for value in measured), sum(value.denominator for value in measured), minimum)
     else:
-        result = _number_count(sum(value.value for value in complete))
+        count = sum(value.value for value in complete)
+        denominators = [value.denominator for value in relevant]
+        result = Assessment("fail" if count else "pass", count, count, None if None in denominators else sum(denominators))
     known_failure = metric in {"01", "02", "03", "04", "05", "06", "10"} and result.status == "fail"
     if incomplete_status is not None and not known_failure:
         value = result.value if complete or metric == "07" and result.denominator else None

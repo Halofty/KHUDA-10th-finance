@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import closing
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import json
 import logging
@@ -12,6 +12,7 @@ import sqlite3
 import yaml
 
 from khuda_quant.execution.risk_gate import integer, money
+from khuda_quant.market_day import next_trading_day
 from khuda_quant.reporting.kpi_report import KST, METRICS, build_report
 from khuda_quant.reporting.notifier import Notifier
 from khuda_quant.store import db
@@ -73,46 +74,68 @@ def _payload(report):
     return json.dumps(report, default=_decimal_text, ensure_ascii=False, sort_keys=True, allow_nan=False)
 
 
-def _format_metric(metrics, key, unit):
-    row = metrics[key]
-    value = row["value"]
-    status = STATUSES[row["status"]]
+def _cell(key, row, shares=None):
+    """KPI 표에 그대로 옮겨 적는 값. 예: 01 '0 / 8건', 03 '0주 / 0건'. 판정은 괄호 안에 붙인다."""
+    value, numerator, denominator = row["value"], row["numerator"], row["denominator"]
     if value is None:
-        return status
-    display = f"{value:,.2f}" if isinstance(value, Decimal) else f"{value:,}"
-    return f"{display}{unit} ({status})"
+        return STATUSES[row["status"]]
+    if key in ("01", "04", "05", "06"):
+        text = f"{value:,} / {denominator:,}건" if denominator is not None else f"{value:,}건"
+    elif key == "02":
+        text = f"{value:,}종목"
+    elif key == "03":
+        text = f"{'?' if shares is None else f'{shares:,}'}주 / {value:,}건"
+    elif key == "07":
+        text = f"{value:,.1f}bp ({row['measured_count'] or 0}건)"
+    elif key in ("08", "09"):
+        text = f"{value:,.1f}%"
+    elif key == "10":
+        text = f"{value:,.2f}%p"
+    else:  # 11~14: 비율 (성공 / 대상)
+        text = f"{value:,.0f}% ({numerator:,}/{denominator:,})"
+    return f"{text} ({STATUSES[row['status']]})"
 
 
-def _slack_summary(report, today):
-    daily = today["metrics"]
-    period = report["metrics"]
+def _lines(metrics, shares, unattended):
+    lines = [f"{key} {label}: {_cell(key, metrics[key], shares)}" for key, label in METRICS.items() if key != "15"]
+    return [*lines, f"15 {METRICS['15']}: {unattended}"]
+
+
+def _period_lines(title, report):
+    shares = [day["pre_close"]["remaining_qty"] for day in report["days"] if "pre_close" in day]
     streak = report["unattended"]
-    lines = [
-        f"{today['date']} {'모의' if report['environment'] == 'paper' else '실전'} ETF 리밸런싱 KPI",
-        f"중복 전송 {_format_metric(daily, '01', '건')} · 평균 슬리피지 {_format_metric(daily, '07', 'bp')}",
-        f"목표 체결 완료율 {_format_metric(daily, '09', '%')} · 잔고 불일치 {_format_metric(daily, '02', '종목')}",
-    ]
-    if report["from"] != report["to"]:
-        lines.append(f"누적 {report['from']}~{report['to']} · 중복 {_format_metric(period, '01', '건')} · "
-                     f"슬리피지 {_format_metric(period, '07', 'bp')} · 완료율 {_format_metric(period, '09', '%')}")
-    if streak["scheduled"]:
-        lines.append(f"무인 성공 {streak['successes']}/{streak['scheduled']}회 · 최장 연속 {streak['longest']}회 "
-                     f"({STATUSES[streak['status']]})")
-    else:
-        lines.append("무인 성공 해당 없음")
-    for status in ("fail", "provisional", "unmeasurable"):
-        ids = [ident for ident in METRICS if daily[ident]["status"] == status]
-        if ids:
-            lines.append(f"{STATUSES[status]} {'·'.join(ids)}")
+    unattended = (f"최장 {streak['longest']}회 · 성공 {streak['successes']}/{streak['scheduled']}회 "
+                  f"({STATUSES[streak['status']]})" if streak["scheduled"] else STATUSES["not_applicable"])
+    return [f"[{title} {report['from']}~{report['to']}]",
+            *_lines(report["metrics"], None if None in shares else sum(shares), unattended)]
+
+
+def _slack_summary(report, today, periods=()):
+    """일별 15개 지표. periods = [(제목, 보고서)]: 주 마지막 거래일의 주간·전체 합계"""
+    status = today["metrics"]["15"]["status"]
+    # 오늘 회차의 성공 여부 · 그날까지 이어진 연속 성공 횟수 (KPI 표의 '성공 · 4회')
+    unattended = (f"{'성공' if status == 'pass' else '실패'} · {report['unattended']['current']}회"
+                  if status in ("pass", "fail") else STATUSES[status])
+    lines = [f"{today['date']} {'모의' if report['environment'] == 'paper' else '실전'} 리밸런싱 KPI",
+             f"[일별 {today['date']}]",
+             *_lines(today["metrics"], today.get("pre_close", {}).get("remaining_qty"), unattended)]
+    for title, period in periods:
+        lines += _period_lines(title, period)
+    config = report["config"]
+    unset = [name for name, value in (("계획 생성 마감 시각", config["times"]["signal_due"]),
+                                      ("시세 유효시간", config["max_quote_age_sec"]),
+                                      ("알림 수신 기한", config["max_alert_delay_sec"])) if value is None]
+    if unset:
+        lines.append(f"미설정 (config/kpi.yaml, 측정 불가 원인): {' · '.join(unset)}")
     return "\n".join(lines)
 
 
-def _send_slack(notifier, report, day):
+def _send_slack(notifier, report, day, periods=()):
     if ("kpi_report" not in notifier.events or notifier.channel != "slack"
             or not notifier.environ.get("SLACK_WEBHOOK_URL")):
         logging.warning("KPI Slack 전송을 위해 채널, kpi_report 이벤트 및 Webhook 설정이 필요합니다")
         return False
-    return notifier.send("kpi_report", _slack_summary(report, day))
+    return notifier.send("kpi_report", _slack_summary(report, day, periods))
 
 
 def publish_after_daily(database, environment, run_id, notifier, *, config_path=DEFAULT_CONFIG, now=None):
@@ -136,24 +159,31 @@ def publish_after_daily(database, environment, run_id, notifier, *, config_path=
         ).fetchone()[0]
         first = date.fromisoformat(configured_start or earliest or day.isoformat())
         first = min(first, day)
+        # 그 주의 마지막 거래일이면 주간 합계도 만든다 (다음 거래일이 다음 주)
+        monday = day - timedelta(days=day.weekday())
+        week_end = next_trading_day(day) >= monday + timedelta(days=7)
+        week_first = max(first, monday)
         with db.transaction(connection):
             report = build_report(connection, environment, first, day, config, now=now)
             today = report if first == day else build_report(connection, environment, day, day, config, now=now)
+            week = build_report(connection, environment, week_first, day, config, now=now) if week_end else None
         changed = _save(connection, today, _payload(today), now)
         if first != day:
             changed = _save(connection, report, _payload(report), now) or changed
+        periods = []
+        if week is not None and week_first != day:
+            changed = _save(connection, week, _payload(week), now) or changed
+            periods.append(("주간", week))
+        if week is not None and first != week_first:
+            periods.append(("전체", report))
     if changed and "kpi_report" in notifier.events and notifier.channel == "slack":
-        if not _send_slack(notifier, report, today["days"][0]):
+        if not _send_slack(notifier, report, today["days"][0], periods):
             logging.warning("KPI Slack 요약을 전송하지 못했습니다 (%s)", day)
 
 
 def _print_report(report):
-    print(f"KPI {report['environment']} {report['from']} ~ {report['to']}")
-    for ident, label in METRICS.items():
-        metric = report["metrics"][ident]
-        value = metric["value"]
-        display = f"{value:.2f}" if isinstance(value, Decimal) else str(value) if value is not None else "—"
-        print(f"{ident} {label}  {display}  [{STATUSES[metric['status']]}]")
+    print(f"KPI {report['environment']}")
+    print("\n".join(_period_lines("기간", report)))
 
 
 def main(argv=None):
@@ -188,7 +218,8 @@ def main(argv=None):
                 _save(connection, report, payload, now)
         if args.slack:
             settings = yaml.safe_load(args.settings.read_text(encoding="utf-8")) or {}
-            if not _send_slack(Notifier(settings.get("notify")), report, report["days"][-1]):
+            periods = [("기간", report)] if report["from"] != report["to"] else []
+            if not _send_slack(Notifier(settings.get("notify")), report, report["days"][-1], periods):
                 return 1
     except (OSError, ValueError, TypeError, LookupError, sqlite3.Error, yaml.YAMLError) as error:
         parser.error(str(error))

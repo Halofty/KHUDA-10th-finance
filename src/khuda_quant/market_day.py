@@ -98,10 +98,19 @@ def next_trading_day(day: date, *, calendar_path: str | Path = DEFAULT_CALENDAR_
             return day
 
 
-def is_rebalance_day(day: date, *, calendar_path=DEFAULT_CALENDAR_PATH) -> bool:
-    """현재 주간 전략의 실행일은 그 주(월~금)의 첫 거래일이다."""
+def rebalance_cadence(settings) -> str:
+    """설정의 strategy.params.rebalance. daily가 아니면 주간(그 주 첫 거래일)이다. 전략·예약 조건·일일 점검이 같은 값을 본다."""
+    strategy = settings.get("strategy") if isinstance(settings, Mapping) else None
+    params = strategy.get("params") if isinstance(strategy, Mapping) else None
+    return "daily" if isinstance(params, Mapping) and params.get("rebalance") == "daily" else "weekly"
+
+
+def is_rebalance_day(day: date, *, calendar_path=DEFAULT_CALENDAR_PATH, cadence="weekly") -> bool:
+    """주간 전략의 실행일은 그 주(월~금)의 첫 거래일이다. cadence가 daily면 모든 거래일이다."""
     if not is_trading_day(day, calendar_path=calendar_path):
         return False
+    if cadence == "daily":
+        return True
     for offset in range(1, day.weekday() + 1):
         earlier = day - timedelta(days=offset)
         if earlier.year == day.year and is_trading_day(earlier, calendar_path=calendar_path):
@@ -126,7 +135,7 @@ def check_execution(job, now, settings, connection, holiday_check, holiday_lock_
     try:
         if not is_trading_day(day, calendar_path=calendar_path):
             return 1, "NON_TRADING_DAY"
-        if job == "rebalance" and not is_rebalance_day(day, calendar_path=calendar_path):
+        if job == "rebalance" and not is_rebalance_day(day, calendar_path=calendar_path, cadence=rebalance_cadence(settings)):
             return 1, "NOT_REBALANCE_DAY"
     except LookupError:
         return 255, "HOLIDAY_YEAR_UNSUPPORTED"

@@ -55,7 +55,8 @@ def record_order_check(connection, plan, at, stage, reasons, quote, *, cash, sel
         inputs[key] = value.isoformat() if isinstance(value, datetime) else value if isinstance(value, str) else None
     inputs.update(cash_available=number(cash), sellable_quantity=number(sellable), filled_quantity=int(filled),
                   approved_quantity=int(plan["quantity"] if approved is None else approved), stop_present=stop_present,
-                  halted=quote.get("halted") if type(quote.get("halted")) is bool else None)
+                  halted=quote.get("halted") if type(quote.get("halted")) is bool else None,
+                  etf=quote.get("etf") if type(quote.get("etf")) is bool else None)  # 주식 시세만 False (iNAV 없음)
     if cancelled_quantity is not None:
         inputs["confirmed_cancelled_quantity"] = int(cancelled_quantity)
     if rejected_order_id is not None:
@@ -74,6 +75,15 @@ def record_dispatch(connection, order_id, check_id, at, quantity, order_type, re
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (order_id, check_id, at.isoformat(), quantity, order_type, reason, prior_order_id,
          None if book is None else _json(book)),
+    )
+
+
+def record_schedule(connection, environment, day, scheduled_at, recorded_at):
+    """예약표(KPI 11·15): 이날 예정된 리밸런싱 회차. jobs.kpi_events로 운영자가 넣는 것과 같은 식별자(날짜)를 쓴다."""
+    connection.execute(
+        "INSERT INTO kpi_operator_events (environment, event_key, kind, occurred_at, recorded_at, trial) "
+        "VALUES (?, ?, 'scheduled', ?, ?, 0) ON CONFLICT DO NOTHING",
+        (environment, day.isoformat(), scheduled_at.isoformat(), recorded_at.isoformat()),
     )
 
 
