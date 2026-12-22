@@ -373,7 +373,8 @@ def _weight_error(starting, initial, policy, closing, values, cash_field, maximu
     total_left, total_right = sum(left), sum(right)
     if not total_left or not total_right:
         return Assessment("unmeasurable")
-    error = 100 * sum(abs(a / total_left - b / total_right) for a, b in zip(left, right, strict=True))
+    # 종목·현금별 비중 차이의 절댓값 합의 절반 = 계획에서 다른 곳으로 옮겨 간 비중. 못 산 1%는 주식 -1%·현금 +1%라 합은 2, 오차는 1%p
+    error = 50 * sum(abs(a / total_left - b / total_right) for a, b in zip(left, right, strict=True))
     return Assessment("pass" if error <= maximum else "fail", error)
 
 
