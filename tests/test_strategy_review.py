@@ -30,6 +30,20 @@ def test_full_investment():
     assert sorted(rows.target_weight) == [0, 1]
 
 
+def test_daily_rebalance_uses_previous_session_on_any_trading_day():
+    prices = backtest.read_prices(PRICES)[["091160", "102970", "117700"]]
+    monday, tuesday = pd.Timestamp("2026-10-26"), pd.Timestamp("2026-10-27")
+    assert generate_targets(prices, [tuesday]).empty  # 주간(기본)은 그 주 첫 거래일에만 낸다
+    daily = generate_targets(prices, [monday, tuesday], rebalance="daily")
+    assert sorted(set(zip(daily.as_of, daily.execution_date))) == [
+        (pd.Timestamp("2026-10-23"), monday), (monday, tuesday)]  # 실행일 직전 거래일까지만 본다
+    assert set(daily.strategy_version) == {"momentum-20-2-0.8-daily-v1"}
+    weekly = generate_targets(prices, [monday])  # 주 첫 거래일에는 주간과 같은 종목·비중
+    assert list(weekly.target_weight) == list(daily[daily.execution_date == monday].target_weight)
+    with pytest.raises(ValueError, match="rebalance"):
+        generate_targets(prices, [monday], rebalance="monthly")
+
+
 @pytest.mark.parametrize("mode", [[], ["--strategy", "momentum"]])
 def test_targets_need_replay_mode(tmp_path, capsys, mode):
     out = tmp_path / "output"
