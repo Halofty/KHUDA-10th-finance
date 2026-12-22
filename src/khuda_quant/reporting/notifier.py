@@ -3,18 +3,22 @@
 # 이벤트 이름과 짧은 메시지만 전달하고, 외부 알림 실패 시에도 주문을 다시 시도하지 않는다.
 # --check-slack은 운영자가 설정된 Webhook의 접수를 시험할 때만 사용한다.
 # run_report·kpi_report(실행·KPI 요약)와 log(경고 로그)는 notify.on에 적었을 때만 보낸다.
+# error·mismatch를 보낼 때 incidents가 있으면 KPI 14의 장애 기록을 남기고 그 키를 메시지 끝에 붙인다.
 
 import argparse
 from collections.abc import Mapping
+from datetime import datetime
 import logging
 import os
 import re
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import requests
 
 
 OPT_IN = frozenset({"run_report", "kpi_report", "log"})  # on에 적어야만 보낸다.
+INCIDENTS = frozenset({"error", "mismatch"})  # 보낼 때 장애 기록(KPI 14)을 남기는 알림
 EVENTS = frozenset({"plan", "order", "fill", "error", "mismatch", "skip", "daily_report"}) | OPT_IN
 MASK = "[REDACTED]"
 SECRET_NAMES = (
@@ -75,7 +79,7 @@ def _slack_webhook(url: str) -> bool:
 class Notifier:
     """설정된 이벤트만 Slack으로 전달한다. 주소가 없으면 화면에만 출력한다."""
 
-    def __init__(self, config=None, *, environ=None, output=print, post=None):
+    def __init__(self, config=None, *, environ=None, output=print, post=None, incidents=None):
         config = {} if config is None else config
         if not isinstance(config, Mapping):
             raise ValueError("notify는 설정 표여야 합니다")
@@ -90,6 +94,7 @@ class Notifier:
         self.environ = os.environ if environ is None else environ
         self.output = output
         self.post = requests.post if post is None else post
+        self.incidents = incidents  # (키, 시각)을 받아 장애를 기록하는 함수. 없으면 기록하지 않는다
 
     def send(self, event: str, message: str) -> bool:
         if event not in EVENTS:
@@ -98,6 +103,12 @@ class Notifier:
             raise TypeError("알림에는 설정이나 환경변수 표 대신 문자열 메시지를 전달합니다")
         if event not in self.events:
             return False
+        if event in INCIDENTS and self.incidents is not None:
+            # 키에 8자리 숫자가 이어지면 계좌번호로 보고 가리므로 날짜를 -로 나눈다
+            at = datetime.now(ZoneInfo("Asia/Seoul"))
+            key = f"{at:%Y-%m-%d-%H%M%S}-{event}"
+            self.incidents(key, at)
+            message = f"{message} (장애 기록 {key})"
         message = redact(f"[{event}] {message}", self.environ)
         url = self.environ.get("SLACK_WEBHOOK_URL", "")
         if self.channel == "stdout" or not url:

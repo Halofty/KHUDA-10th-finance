@@ -903,7 +903,7 @@ def main(argv=None, *, services=None):
             except ValueError as exc:
                 parser.error(str(exc))
         db_path = args.db or ROOT / "data" / f"operations-{args.env}.sqlite3"
-        notifier = Notifier(settings.get("notify"))
+        notifier = Notifier(settings.get("notify"), incidents=kpi.incident_recorder(db_path, args.env))
     if "log" in notifier.events:  # 화면에만 남던 경고 로그도 알림으로 보낸다
         logging.getLogger().addHandler(LogAlerts(notifier))
     result = run_rebalance(services, settings=settings, db_path=db_path, lock_path=ROOT / "data" / "rebalance.lock",

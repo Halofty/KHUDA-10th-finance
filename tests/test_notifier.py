@@ -124,3 +124,19 @@ def test_run_report_and_log_are_sent_only_when_listed():
     finally:
         logger.removeHandler(handler)
     assert printed == ["[log] KIS 주문 거절: [REDACTED] 주문가능금액 초과"]
+
+
+def test_error_alert_records_an_incident_with_its_key_for_metric_14(tmp_path):
+    from contextlib import closing
+    from khuda_quant.store import db, kpi
+
+    path, printed = tmp_path / "operations-paper.sqlite3", []
+    notifier = Notifier({"channel": "stdout", "on": ["error", "order"]}, environ={}, output=printed.append,
+                        incidents=kpi.incident_recorder(path, "paper"))
+    notifier.send("order", "033240 buy 요청 접수")
+    notifier.send("error", "INTERNAL_ERROR:KisUnknown")
+    with closing(db.connect(path)) as connection:
+        rows = connection.execute("SELECT event_key, kind, trial FROM kpi_operator_events").fetchall()
+    assert [(row["kind"], row["trial"]) for row in rows] == [("incident", 0)]
+    key = rows[0]["event_key"]  # 운영자가 받은 시각을 같은 키로 기록할 수 있게 알림에 그대로 보인다 (계좌번호로 가려지지 않음)
+    assert printed[1].endswith(f"(장애 기록 {key})") and key not in printed[0]

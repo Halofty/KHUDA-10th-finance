@@ -199,7 +199,7 @@ def test_daily_finishes_before_kpi_slack_publication(account, monkeypatch, daily
         posts.append(json["text"])
         return SimpleNamespace(status_code=slack_status)
 
-    def make_notifier(config):
+    def make_notifier(config, **_):  # incidents 등 추가 인자는 이 시험과 무관
         return Notifier({"channel": "slack", "on": ["kpi_report"]},
                         environ={"SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/fake"}, post=post)
 

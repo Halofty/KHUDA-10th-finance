@@ -211,8 +211,8 @@ def main(argv=None):
     settings = yaml.safe_load(args.settings.read_text(encoding="utf-8")) or {}
     if settings.get("paper_only") and args.env == "live":
         parser.error("모의 전용 설정을 실전 환경에서 사용할 수 없습니다")
-    notifier = Notifier(settings.get("notify"))
     path = args.db or ROOT / "data" / f"operations-{args.env}.sqlite3"
+    notifier = Notifier(settings.get("notify"), incidents=kpi.incident_recorder(path, args.env))
     started, run_id = datetime.now(KST), uuid4().hex
     result = _run_daily_job(args, settings, path, notifier.send, started, run_id)
     if args.kpi_report and not args.capture:
