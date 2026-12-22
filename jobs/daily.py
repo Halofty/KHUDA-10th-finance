@@ -19,7 +19,7 @@ from khuda_quant.data.fetchers import FdrFetcher
 from khuda_quant.data.validators import validate_prices
 from khuda_quant.execution.reconcile import reconcile
 from khuda_quant.kis.kis_broker import KisBroker
-from khuda_quant.market_day import is_rebalance_day, is_trading_day
+from khuda_quant.market_day import is_rebalance_day, is_trading_day, rebalance_cadence
 from khuda_quant.reporting.notifier import Notifier
 from khuda_quant.store import db, kpi
 from khuda_quant.store.locking import execution_lock, reconciliation_lock_path
@@ -29,9 +29,9 @@ KST = ZoneInfo("Asia/Seoul")
 KIS_ENV = {"paper": "demo", "live": "real"}
 
 
-def scheduled_today(day):
-    """현재 momentum과 같은 주 첫 거래일. 월요일이 휴장이면 다음 거래일로 넘어간다."""
-    return is_rebalance_day(day)
+def scheduled_today(day, settings=None):
+    """현재 momentum과 같은 주 첫 거래일. 월요일이 휴장이면 다음 거래일로 넘어간다. 설정의 주기가 daily면 매 거래일."""
+    return is_rebalance_day(day, cadence=rebalance_cadence(settings))
 
 
 def expected_positions(connection):
@@ -246,7 +246,7 @@ def _run_daily_job(args, settings, path, notify, started, run_id):
                 db.finish_run(connection, run_id, "ok" if ok else "failed", datetime.now(KST),
                               None if ok else "KPI_CAPTURE_INCOMPLETE")
                 return 0 if ok else 1
-            scheduled = scheduled_today(day)
+            scheduled = scheduled_today(day, settings)
             # KIS가 응답하지 않는 날에도 실행 누락은 먼저 알린다.
             runs = check_runs(connection, day, scheduled, notify)
             expected, baseline_at = position_baseline(connection)

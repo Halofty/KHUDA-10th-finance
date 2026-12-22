@@ -53,6 +53,17 @@ def test_first_session_after_holiday_and_daily_share_cache(condition, session):
     assert calls == [session] and not records()
 
 
+def test_daily_cadence_runs_on_every_trading_day(condition, tmp_path):
+    run, records, _, _ = condition
+    assert run("rebalance", "2026-03-04T15:00:00+09:00", env="paper") == 1  # 주간(기본): 수요일은 실행일이 아니다
+    (tmp_path / "settings.yaml").write_text(
+        'order_window: "09:15~15:10"\nstrategy:\n  params: {rebalance: daily}\n', encoding="utf-8")
+    assert run("rebalance", "2026-03-04T15:00:00+09:00", env="paper") == 0
+    assert run("rebalance", "2026-03-02T15:00:00+09:00", env="paper") == 1  # 휴장일은 여전히 건너뛴다
+    assert [row[2] for row in records()] == ["NOT_REBALANCE_DAY", "NON_TRADING_DAY"]
+    assert is_rebalance_day(date(2026, 3, 4), cadence="daily") and not is_rebalance_day(date(2026, 3, 4))
+
+
 @pytest.mark.parametrize(("job", "stamp", "code", "reason"), [
     ("rebalance", "2026-03-02T15:00:00+09:00", 1, "NON_TRADING_DAY"),
     ("rebalance", "2026-03-04T15:00:00+09:00", 1, "NOT_REBALANCE_DAY"),
