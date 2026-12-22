@@ -126,17 +126,22 @@ def test_run_report_and_log_are_sent_only_when_listed():
     assert printed == ["[log] KIS 주문 거절: [REDACTED] 주문가능금액 초과"]
 
 
-def test_error_alert_records_an_incident_with_its_key_for_metric_14(tmp_path):
+def test_error_alert_records_incident_and_slack_receipt_for_metric_14(tmp_path):
     from contextlib import closing
     from khuda_quant.store import db, kpi
 
-    path, printed = tmp_path / "operations-paper.sqlite3", []
-    notifier = Notifier({"channel": "stdout", "on": ["error", "order"]}, environ={}, output=printed.append,
-                        incidents=kpi.incident_recorder(path, "paper"))
-    notifier.send("order", "033240 buy 요청 접수")
-    notifier.send("error", "INTERNAL_ERROR:KisUnknown")
+    path, posts, printed = tmp_path / "operations-paper.sqlite3", [], []
+    url = {"SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/fake"}
+    status = iter((200, 200, 500))
+    slack = Notifier({"channel": "slack", "on": ["error", "mismatch", "order"]}, environ=url, output=printed.append,
+                     post=lambda _url, json, **_: posts.append(json["text"]) or SimpleNamespace(status_code=next(status)),
+                     incidents=kpi.incident_recorder(path, "paper"))
+    slack.send("order", "033240 buy 요청 접수")
+    slack.send("error", "INTERNAL_ERROR:KisUnknown")      # Slack이 받음 → 장애와 수신 기록
+    slack.send("mismatch", "잔고 불일치 1건 확인 필요")     # Slack 전송 실패 → 장애 기록만
     with closing(db.connect(path)) as connection:
-        rows = connection.execute("SELECT event_key, kind, trial FROM kpi_operator_events").fetchall()
-    assert [(row["kind"], row["trial"]) for row in rows] == [("incident", 0)]
-    key = rows[0]["event_key"]  # 운영자가 받은 시각을 같은 키로 기록할 수 있게 알림에 그대로 보인다 (계좌번호로 가려지지 않음)
-    assert printed[1].endswith(f"(장애 기록 {key})") and key not in printed[0]
+        rows = connection.execute("SELECT event_key, kind, trial FROM kpi_operator_events ORDER BY event_key, kind").fetchall()
+    keys = sorted({row["event_key"] for row in rows})
+    assert [(row["kind"], row["trial"]) for row in rows] == [("incident", 0), ("slack_received", 0), ("incident", 0)]
+    # 알림 끝에 식별자가 그대로 보인다 (8자리 숫자가 이어지지 않아 계좌번호로 가려지지 않음)
+    assert posts[1].endswith(f"(장애 기록 {keys[0]})") and keys[1] in printed[0] and keys[0] not in posts[0]

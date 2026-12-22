@@ -4,6 +4,7 @@
 # --check-slack은 운영자가 설정된 Webhook의 접수를 시험할 때만 사용한다.
 # run_report·kpi_report(실행·KPI 요약)와 log(경고 로그)는 notify.on에 적었을 때만 보낸다.
 # error·mismatch를 보낼 때 incidents가 있으면 KPI 14의 장애 기록을 남기고 그 키를 메시지 끝에 붙인다.
+# Slack이 알림을 받으면(2xx) 같은 키로 수신 기록도 남긴다.
 
 import argparse
 from collections.abc import Mapping
@@ -94,7 +95,7 @@ class Notifier:
         self.environ = os.environ if environ is None else environ
         self.output = output
         self.post = requests.post if post is None else post
-        self.incidents = incidents  # (키, 시각)을 받아 장애를 기록하는 함수. 없으면 기록하지 않는다
+        self.incidents = incidents  # (키, 시각, 종류)를 받아 장애·수신을 기록하는 함수. 없으면 기록하지 않는다
 
     def send(self, event: str, message: str) -> bool:
         if event not in EVENTS:
@@ -103,6 +104,7 @@ class Notifier:
             raise TypeError("알림에는 설정이나 환경변수 표 대신 문자열 메시지를 전달합니다")
         if event not in self.events:
             return False
+        key = None
         if event in INCIDENTS and self.incidents is not None:
             # 키에 8자리 숫자가 이어지면 계좌번호로 보고 가리므로 날짜를 -로 나눈다
             at = datetime.now(ZoneInfo("Asia/Seoul"))
@@ -119,6 +121,8 @@ class Notifier:
             try:
                 response = self.post(url, json={"text": message}, timeout=5, allow_redirects=False)
                 if 200 <= response.status_code < 300:
+                    if key is not None:
+                        self.incidents(key, datetime.now(ZoneInfo("Asia/Seoul")), "slack_received")
                     return True
             except requests.RequestException:
                 pass

@@ -36,9 +36,8 @@ def load_config(path):
             raise ValueError(f"{key}에 0 이상의 기준값이 필요합니다")
     if not integer(thresholds["unattended_streak"], 1):
         raise ValueError("unattended_streak에 양의 정수가 필요합니다")
-    for key in ("max_quote_age_sec", "max_alert_delay_sec"):
-        if config[key] is not None and not integer(config[key]):
-            raise ValueError(f"{key}에 0 이상의 정수 또는 null이 필요합니다")
+    if config["max_quote_age_sec"] is not None and not integer(config["max_quote_age_sec"]):
+        raise ValueError("max_quote_age_sec에 0 이상의 정수 또는 null이 필요합니다")
     if config["portfolio_cash_field"] not in (None, "dnca_tot_amt", "prvs_rcdl_excc_amt"):
         raise ValueError("portfolio_cash_field에는 기록한 KIS 현금 필드 또는 null이 필요합니다")
     if config.get("report_from") is not None:
@@ -121,11 +120,10 @@ def _slack_summary(report, today, periods=()):
              *_lines(today["metrics"], today.get("pre_close", {}).get("remaining_qty"), unattended)]
     for title, period in periods:
         lines += _period_lines(title, period)
-    config = report["config"]
-    unset = [name for name, value in (("시세 유효시간", config["max_quote_age_sec"]),
-                                      ("알림 수신 기한", config["max_alert_delay_sec"])) if value is None]
-    if unset:
-        lines.append(f"미설정 (config/kpi.yaml, 측정 불가 원인): {' · '.join(unset)}")
+    # 시세 유효시간이 비어 04가 실제로 측정 불가로 나온 때만 알린다. 주식만 거래한 날은 04가 해당 없음이라 나오지 않는다
+    shown = [today["metrics"]["04"], *(period["metrics"]["04"] for _, period in periods)]
+    if report["config"]["max_quote_age_sec"] is None and any(metric["status"] == "unmeasurable" for metric in shown):
+        lines.append("미설정 (config/kpi.yaml, 04 측정 불가 원인): 시세 유효시간")
     return "\n".join(lines)
 
 

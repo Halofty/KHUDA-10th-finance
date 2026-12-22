@@ -26,15 +26,15 @@ def number(value):
 
 
 def incident_recorder(path, environment):
-    """오류·잔고 불일치 알림을 보낼 때 KPI 14의 장애 기록을 남기는 함수. 받은 시각은 운영자가 같은 키로 기록한다
-    (python -m jobs.kpi_events slack_received <키> --at <받은 시각>). 기록에 실패해도 알림과 실행은 그대로 간다."""
-    def record(key, at):
+    """오류·잔고 불일치 알림을 보낼 때 KPI 14의 장애(incident)와 Slack 수신(slack_received) 기록을 남기는 함수.
+    기록에 실패해도 알림과 실행은 그대로 간다."""
+    def record(key, at, kind="incident"):
         try:
             with closing(db.connect(path)) as connection:
                 connection.execute(
                     "INSERT INTO kpi_operator_events (environment, event_key, kind, occurred_at, recorded_at, trial) "
-                    "VALUES (?, ?, 'incident', ?, ?, 0) ON CONFLICT DO NOTHING",
-                    (environment, key, at.isoformat(), datetime.now(at.tzinfo).isoformat()),
+                    "VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT DO NOTHING",
+                    (environment, key, kind, at.isoformat(), datetime.now(at.tzinfo).isoformat()),
                 )
         except Exception as error:
             logging.warning("장애 기록 실패: %s", type(error).__name__)
