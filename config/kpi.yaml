@@ -21,5 +21,5 @@ max_quote_age_sec: null
 # prvs_rcdl_excc_amt(D+2 예수금)는 당일 체결이 바로 반영된다. dnca_tot_amt(D+0)는 결제일까지 그대로라 장중 비교에 쓰지 않는다.
 portfolio_cash_field: prvs_rcdl_excc_amt
 # 같은 DB에서 새 운용 기간을 시작할 때 누적 집계 시작일을 지정한다.
-report_from: null
+report_from: 2026-12-23  # 12/21·12/22는 시각을 당긴 시험일이라 주간·전체 합계에서 뺀다
 required_recovery_cases: [lost_response, forced_exit, partial_restart]

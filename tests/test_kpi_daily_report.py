@@ -200,7 +200,7 @@ def test_week_end_slack_adds_weekly_totals(tmp_path):
                         environ={"SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/fake"},
                         post=lambda url, *, json, **kw: messages.append(json["text"]) or SimpleNamespace(status_code=200))
     config = tmp_path / "kpi.yaml"
-    config.write_text(yaml.safe_dump({**yaml.safe_load(kpi_report.DEFAULT_CONFIG.read_text(encoding="utf-8")), "times": TIMES}),
+    config.write_text(yaml.safe_dump({**yaml.safe_load(kpi_report.DEFAULT_CONFIG.read_text(encoding="utf-8")), "times": TIMES, "report_from": None}),
                       encoding="utf-8")
     kpi_report.publish_after_daily(path, "paper", f"{friday}:daily", notifier, config_path=config, now=at(friday, 16, 0))
     assert f"[주간 {DAY}~{friday}]" in messages[0] and "01 중복 전송: 0 / 4건 (통과)" in messages[0]
