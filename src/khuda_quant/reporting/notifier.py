@@ -108,7 +108,7 @@ class Notifier:
         if event in INCIDENTS and self.incidents is not None:
             # 키에 8자리 숫자가 이어지면 계좌번호로 보고 가리므로 날짜를 -로 나눈다
             at = datetime.now(ZoneInfo("Asia/Seoul"))
-            key = f"{at:%Y-%m-%d-%H%M%S}-{event}"
+            key = f"{at:%Y-%m-%d-%H%M%S-%f}-{event}"  # 같은 초의 알림도 따로 센다
             self.incidents(key, at)
             message = f"{message} (장애 기록 {key})"
         message = redact(f"[{event}] {message}", self.environ)
