@@ -338,6 +338,7 @@ def test_order_that_never_reached_kis_does_not_block_next_run(flow):
     run = flow(error=KisUnknown("응답 없음"))
     # 멈춘 직후에는 접수 안 됨으로 정하지 않고 다음 실행을 막는다. 5분이 지난 뒤의 settle이 정한다
     assert run.reason == "ORDER_UNKNOWN" and run.query("SELECT status FROM orders") == [("unknown",)]
+    assert run.elapsed < timedelta(minutes=3)  # 2분 확인을 멈추면서 되풀이하지 않는다
     assert flow("plan", start=MONDAY + timedelta(minutes=3)).reason == "UNRESOLVED_ORDERS"
     assert flow("settle", start=MONDAY + timedelta(minutes=5)).status == "ok"
     assert run.query("SELECT status FROM orders") == [("rejected",)]
@@ -481,7 +482,6 @@ LOST, REFUSED, CHANGED = KisUnknown("응답 없음"), KisError("거절"), KeyErr
 
 
 FAULTS = {  # 이름: (장애, 중단 사유)
-    "new-lost": (broken("place", LOST, accepted=True), "ORDER_UNKNOWN"),
     "fills-changed": (broken("fills", CHANGED), "INTERNAL_ERROR:KeyError"),
     "zero-amount": (zero_amount, "INTERNAL_ERROR:ValueError"),
     "quote-broken": (broken_quote_before_revise, "INTERNAL_ERROR:KeyError"),
@@ -1263,8 +1263,7 @@ def test_restart_after_rejection_skips_exhausted_symbol_and_places_unattempted_o
     assert [o["ticker"] for o in resumed.broker.orders.values()] == [LOSER] * 4 + list(WINNERS)
 
 
-@pytest.mark.parametrize("recover_later", [False, True])
-def test_response_lost_during_ioc_reorder_is_matched_by_actual_request_quantity(flow, monkeypatch, recover_later):
+def test_response_lost_during_ioc_reorder_is_matched_by_actual_request_quantity(flow, monkeypatch):
     plans = [{"ticker": WINNERS[0], "side": "buy", "quantity": 10, "limit_price": 14505}]
     real = KisDouble.place
 
@@ -1276,12 +1275,11 @@ def test_response_lost_during_ioc_reorder_is_matched_by_actual_request_quantity(
 
     with monkeypatch.context() as patched:
         patched.setattr(KisDouble, "place", lose_second)
-        if recover_later:
-            patched.setattr(KisServices, "settle", lambda self, connection, cancel: None)
+        patched.setattr(KisServices, "settle", lambda self, connection, cancel: None)
         run = flow(execution=IOC, plans=plans, fill=lambda n, qty: 6 if n == 1 else 2)
     assert run.reason == "ORDER_UNKNOWN" and len(run.broker.orders) == 2
     assert run.query("SELECT requested_quantity,status FROM orders ORDER BY id") == [
-        (10, "accepted"), (4, "unknown" if recover_later else "accepted")]
+        (10, "accepted"), (4, "unknown")]
     resumed = flow(execution=IOC, plans=plans, broker=run.broker, start=MONDAY + timedelta(minutes=1))
     assert resumed.reason == "PLAN_GATE_BLOCKED" and len(resumed.broker.orders) == 2
     assert resumed.query("SELECT requested_quantity,status,order_no FROM orders ORDER BY id") == [
@@ -1289,8 +1287,7 @@ def test_response_lost_during_ioc_reorder_is_matched_by_actual_request_quantity(
     assert resumed.query("SELECT sum(quantity) FROM fills") == [(8,)]
 
 
-@pytest.mark.parametrize("recover_later", [False, True])
-def test_recovered_unknown_sell_retry_does_not_block_an_unattempted_buy(flow, monkeypatch, recover_later):
+def test_recovered_unknown_sell_retry_does_not_block_an_unattempted_buy(flow, monkeypatch):
     # 매도 재주문의 응답 유실로 매수가 아직 시작되지 않았더라도, 복원 및 대조 후에는 매수를 재개한다.
     plans = [{"ticker": LOSER, "side": "sell", "quantity": 6,
               "limit_price": ioc_limit_price("sell", {
@@ -1308,8 +1305,7 @@ def test_recovered_unknown_sell_retry_does_not_block_an_unattempted_buy(flow, mo
 
     with monkeypatch.context() as patched:
         patched.setattr(KisDouble, "place", lose_second)
-        if recover_later:
-            patched.setattr(KisServices, "settle", lambda self, connection, cancel: None)
+        patched.setattr(KisServices, "settle", lambda self, connection, cancel: None)
         run = flow(execution=IOC, plans=plans, held={LOSER: 10},
                    fill=lambda n, qty: 2 if n <= 2 else qty)
     assert run.reason == "ORDER_UNKNOWN"
@@ -1320,6 +1316,62 @@ def test_recovered_unknown_sell_retry_does_not_block_an_unattempted_buy(flow, mo
     assert [o["ticker"] for o in resumed.broker.orders.values()] == [LOSER, LOSER, WINNERS[0]]
     assert resumed.broker.held[LOSER] == 6 and resumed.broker.held[WINNERS[0]] == 10
     assert resumed.query("SELECT status FROM reconciliations ORDER BY rowid") == [("resolved",), ("resolved",)]
+
+
+def planned(run):
+    return dict(run.query("SELECT ticker, quantity FROM order_plans"))
+
+
+@pytest.mark.parametrize("execution", [IOC, BEST], ids=["ioc_limit", "best_limit"])
+def test_lost_response_is_confirmed_then_remaining_orders_continue(flow, monkeypatch, execution):
+    # 12/23: 접수·체결됐는데 응답만 늦어 뒤 종목을 주문하지 못했다
+    broken("place", LOST, accepted=True, times=1)(monkeypatch)
+    run = flow(execution=execution)
+    assert (run.status, run.reason) == ("ok", None)
+    assert [o["ticker"] for o in run.broker.orders.values()] == list(WINNERS)  # 종목마다 한 번만 보낸다
+    assert run.broker.held == planned(run)
+    assert run.query("SELECT status FROM orders") == [("accepted",)] * 2
+    assert run.query("SELECT sum(quantity) FROM fills") == [(sum(planned(run).values()),)]
+    assert run.query("SELECT status FROM reconciliations") == [("resolved",)]
+    assert not any(alert.startswith("[error]") for alert in run.alerts)
+
+
+def test_partly_filled_lost_order_reorders_only_the_remainder_after_other_tickers(flow, monkeypatch):
+    broken("place", LOST, accepted=True, times=1)(monkeypatch)
+    run = flow(execution=IOC, fill=lambda n, qty: 6 if n == 1 else qty)
+    assert run.status == "ok", run.reason
+    first, second = WINNERS
+    assert [(o["ticker"], o["qty"]) for o in run.broker.orders.values()] == [
+        (first, planned(run)[first]), (second, planned(run)[second]), (first, planned(run)[first] - 6)]
+    assert run.broker.held == planned(run)
+
+
+def test_open_remainder_of_lost_order_is_cancelled_before_continuing(flow, monkeypatch):
+    broken("place", LOST, accepted=True, times=1)(monkeypatch)
+    run = flow(execution=BEST, fill=lambda n, qty: 6 if n == 1 else qty)
+    assert run.status == "ok", run.reason
+    assert run.query("SELECT kind FROM orders ORDER BY id") == [("new",), ("cancel",), ("new",)]
+    assert run.broker.open_qty() == 0 and run.broker.held == {**planned(run), WINNERS[0]: 6}
+
+
+def test_lost_response_stops_when_the_balance_does_not_match(flow, monkeypatch):
+    broken("place", LOST, accepted=True, times=1)(monkeypatch)
+    run = flow(execution=IOC, lost=1)
+    assert run.reason == "BALANCE_MISMATCH" and len(run.broker.orders) == 1
+    assert run.query("SELECT status FROM reconciliations") == [("open",)]
+
+
+def test_interrupt_while_confirming_a_lost_response_stops_the_run(flow, monkeypatch):
+    broken("place", LOST, accepted=True, times=1)(monkeypatch)
+    real = KisServices.settle
+
+    def interrupted(self, connection, *, cancel):
+        real(self, connection, cancel=cancel)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(KisServices, "settle", interrupted)
+    run = flow(execution=IOC)
+    assert run.query("SELECT status, skip_reason FROM runs") == [("failed", "INTERRUPTED")]
+    assert len(run.broker.orders) == 1
 
 
 def test_successful_ioc_run_still_blocks_an_ordinary_duplicate_trade(flow):

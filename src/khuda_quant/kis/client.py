@@ -28,6 +28,7 @@
 # - 로그 가리기: vendor의 _DEBUG를 켜지 않는다(헤더의 키·토큰을 출력함). 계좌번호는 mask()로 가림
 # - 시간 제한: vendor의 requests 호출에는 timeout이 없어 서버가 멈추면 무한 대기한다. connect()가 TIMEOUT을 붙이고,
 #   넘으면 네트워크 예외이므로 KisUnknown이 된다 (TIMEOUT은 연결, 응답 대기에 각각 적용)
+#   주문·정정·취소(POST)의 응답만 ORDER_TIMEOUT까지 기다린다. 끊으면 접수된 주문을 놓치기 때문이다
 
 
 import logging
@@ -46,6 +47,7 @@ VENDOR_DIR = Path(__file__).parent / "vendor"
 SERVERS = {"demo": "vps", "real": "prod"}
 INTERVAL = {"demo": 1.0, "real": 1 / 15}  # 최소 호출 간격(초). demo 0.5초에서 EGW00201 남(26.12.02)
 TIMEOUT = 10  # 초. 조회 응답은 느릴 때 약 3.7초였다(26.11.30)
+ORDER_TIMEOUT = 30  # 초. 모의 주문은 보통 2~6초, 느릴 때 11초 뒤에 접수됐다(26.12.23). 바꾸면 fill_tracker.MATCH_SEC도 확인
 # 초당 호출 초과. EGW00215는 "원장에서 허용 가능한 초당 거래건수를 초과" — 간격 1초를 지킨 모의 10:30 실행에서 남(26.12.21)
 RATE_LIMIT_CODES = ("EGW00201", "EGW00215")
 RATE_LIMIT_RETRIES = 3
@@ -107,7 +109,8 @@ def connect(env: str):
     import kis_auth as ka  # yaml을 만든 뒤에 import해야 함
 
     # vendor가 쓰는 requests 함수는 get, post 둘뿐이다
-    ka.requests = SimpleNamespace(get=partial(requests.get, timeout=TIMEOUT), post=partial(requests.post, timeout=TIMEOUT))
+    ka.requests = SimpleNamespace(get=partial(requests.get, timeout=TIMEOUT),
+                                  post=partial(requests.post, timeout=(TIMEOUT, ORDER_TIMEOUT)))
     ka.auth(svr=SERVERS[env])
     # 발급에 실패하면 vendor는 메시지만 출력하고 넘어가므로 여기서 stop
     # getTREnv().my_token은 안 씀: vendor changeTREnv 버그로 새 토큰이 아니라 이전 값("")이 들어감
