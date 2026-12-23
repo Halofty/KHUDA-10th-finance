@@ -145,3 +145,29 @@ def test_error_alert_records_incident_and_slack_receipt_for_metric_14(tmp_path):
     assert [(row["kind"], row["trial"]) for row in rows] == [("incident", 0), ("slack_received", 0), ("incident", 0)]
     # 알림 끝에 식별자가 그대로 보인다 (8자리 숫자가 이어지지 않아 계좌번호로 가려지지 않음)
     assert posts[1].endswith(f"(장애 기록 {keys[0]})") and keys[1] in printed[0] and keys[0] not in posts[0]
+
+
+def test_errors_in_the_same_second_are_separate_incidents(tmp_path, monkeypatch):
+    from contextlib import closing
+    from datetime import datetime, timedelta
+    from khuda_quant.reporting import notifier
+    from khuda_quant.store import db, kpi
+
+    class Clock(datetime):
+        ticks = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            cls.ticks += 1
+            return datetime(2026, 12, 23, 15, 0, 5, tzinfo=tz) + timedelta(milliseconds=cls.ticks)
+
+    monkeypatch.setattr(notifier, "datetime", Clock)
+    path, status = tmp_path / "operations-paper.sqlite3", iter((200, 500))
+    slack = Notifier({"channel": "slack", "on": ["error"]},
+                     environ={"SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/fake"}, output=lambda _: None,
+                     post=lambda *_, **__: SimpleNamespace(status_code=next(status)),
+                     incidents=kpi.incident_recorder(path, "paper"))
+    assert [slack.send("error", "첫 번째"), slack.send("error", "두 번째")] == [True, False]
+    with closing(db.connect(path)) as connection:
+        kinds = [row["kind"] for row in connection.execute("SELECT kind FROM kpi_operator_events ORDER BY event_key, kind")]
+    assert kinds == ["incident", "slack_received", "incident"]  # 못 받은 두 번째 장애가 첫 번째 수신 기록에 가려지지 않는다
