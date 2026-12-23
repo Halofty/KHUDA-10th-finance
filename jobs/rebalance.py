@@ -11,6 +11,7 @@
 #   ④ 매도 주문 → 체결 확인(fill_tracker)
 #   ⑤ 주문 가능 금액 재조회(inquire_psbl_order) → ⑥ 매수 재계산 → 사전 점검 → 매수 주문 → 체결 확인
 #   → 미체결 처리 → 사후 대조(reconcile) → SQLite 기록 → 알림
+#   신규 주문의 응답이 없으면 정리로 접수·체결을 확정하고 잔고가 맞을 때만 남은 주문을 이어간다. 다시 보내지 않는다
 #   ④~⑥에서 어떤 이유로든 멈추면(오류, Ctrl+C, SIGTERM) 끝내기 전에 ①과 같은 정리를 한다
 # - 처음 시작할 때(보유 0)도 같은 흐름으로 목표 비중만큼 매수한다
 # 2주차: 실행 순서·잠금·기록·사전 점검을 연결한다. 팀 모듈은 아래 Services 인터페이스로 받고,
@@ -227,6 +228,9 @@ class _Run:
         self.rejected_reorders = {}
         self.resuming_failed_orders = False
         self.order_checks = {}
+        self.before = None  # 주문 전 잔고
+        self.interrupted = False  # 정리 도중 Ctrl+C·SIGTERM을 받음
+        self.settle_failed = False  # 응답 없는 주문을 확인하지 못함. 멈추면서 같은 확인을 되풀이하지 않는다
 
     def now(self):
         return _local_now(self.clock)
@@ -555,9 +559,11 @@ class _Run:
             reason = "confirmed_rejection"
         kpi.record_dispatch(self.connection, order_id, check_id, self.now(), request["quantity"],
                             self.settings["execution"]["order_type"], reason, prior_order_id=prior_order_id, book=book)
+        lost = False
         try:
             reply = self.services.place(dict(request))
             status, order_no = reply.get("status"), reply.get("order_no")
+            lost = status == "unknown"  # 응답 없음. 예상 못 한 오류·Ctrl+C는 이어가지 않고 멈춘다
             if status not in ("accepted", "rejected") or (
                 status == "accepted" and (not isinstance(order_no, str) or not order_no.strip())
             ):
@@ -570,6 +576,8 @@ class _Run:
                                      broker_rejected=status == "rejected")
             if status == "rejected":
                 db.finish_plan(self.connection, plan["plan_id"])
+        if lost:
+            return self.resume_lost_order(plan, order_id, request["quantity"])
         if status != "accepted":
             # 자동 재전송하지 않는다. 접수 여부는 멈추기 전에 settle이 KIS에서 확인한다.
             raise StopRun("ORDER_UNKNOWN" if status == "unknown" else "ORDER_REJECTED", "failed")
@@ -605,6 +613,30 @@ class _Run:
             self.notifier.send("fill", f'{plan["ticker"]} 미체결 {plan["quantity"] - filled_quantity}주 종료 확인')
         return report
 
+    def resume_lost_order(self, plan, order_id, quantity):
+        """응답 없는 신규 주문의 접수·체결을 확정한다. 확정되고 잔고도 맞으면 남은 주문을 이어가도록 결과를 돌려준다."""
+        settled = self.settle(cancel=True)
+        if self.interrupted:
+            raise KeyboardInterrupt
+        if not settled:
+            self.settle_failed = True
+            raise StopRun("ORDER_UNKNOWN", "failed")
+        order = next(o for o in db.orders_for_plan(self.connection, plan["plan_id"]) if o["id"] == order_id)
+        if order["broker_rejected"]:
+            raise StopRun("ORDER_REJECTED", "failed")
+        try:
+            differences = self.services.reconcile(self.before, self.account(snapshot=True),
+                                                  db.fills_for_run(self.connection, self.run_id))
+        except Exception:
+            differences = None
+        # 차이가 있으면 멈춘다. 기록과 알림은 execute의 마지막 대조가 한 번만 한다.
+        if order["status"] != "accepted" or differences != []:
+            raise StopRun("ORDER_UNKNOWN", "failed")
+        filled = self.connection.execute(
+            "SELECT coalesce(sum(quantity), 0) FROM fills WHERE order_id=?", (order_id,)).fetchone()[0]
+        self.notifier.send("fill", f'{plan["ticker"]} 응답 없던 주문 확인: 체결 {filled}주, 미체결 {quantity - filled}주 종료')
+        return {"complete": True, "ioc_cancelled_qty": quantity - filled}
+
     def reconcile(self, before):
         after = self.account(snapshot=True)
         differences = self.services.reconcile(before, after, db.fills_for_run(self.connection, self.run_id))
@@ -624,6 +656,7 @@ class _Run:
         try:
             self.services.settle(self.connection, cancel=cancel and policy.get("on_unfilled") != "keep")
         except (Exception, KeyboardInterrupt) as exc:
+            self.interrupted |= isinstance(exc, KeyboardInterrupt)
             # 정리에 실패해도 원래 멈춘 사유를 남긴다. 미확정 기록은 그대로라 다음 실행이 막힌다.
             logging.warning("미완료 주문 정리 실패: %s", type(exc).__name__)
         if db.has_unresolved_orders(self.connection):
@@ -684,7 +717,7 @@ class _Run:
             raise StopRun("DATA_INVALID")
         self.targets = _targets(self.services.target_weights(self.market, self.day, self.settings), self.day, self.settings)
         account_started = self.now()
-        before = self.account(snapshot=True)
+        before = self.before = self.account(snapshot=True)
         account_observed = self.now()
         quotes = self.market["quotes"]
         kpi.record_observation(self.connection, self.run_id, "initial_account", account_started, account_observed, payload={
@@ -734,7 +767,7 @@ class _Run:
         except BaseException as exc:
             # 어떤 이유로 멈추든 남은 주문부터 정리한다. 모두 확정됐으면 잔고를 대조한다.
             self.connection.rollback()
-            if self.settle(cancel=True):
+            if not self.settle_failed and self.settle(cancel=True):
                 if isinstance(exc, StopRun):
                     self.reconcile(before)
                 elif db.run_has_order_requests(self.connection, self.run_id):

@@ -54,7 +54,7 @@ SETTLE_SEC = 120  # settle이 확인을 계속하는 시간. 15:20 종가 동시
 SETTLE_CANCELS = 3  # settle이 보내는 취소 횟수. 남은 수량이 없으면 거절될 뿐이라 여러 번 보내도 된다
 UNSEEN_SEC = 60  # 정정 요청이 이만큼 지나도 주문 목록에 없으면 접수되지 않은 것으로 보고 원주문을 취소한다
 UNSEEN_NEW_SEC = 300  # 신규는 잘못 정하면 미체결 주문을 잊으므로 더 오래 본다
-MATCH_SEC = 30  # 신규 주문의 요청 시각과 KIS 주문 시각의 최대 차이 (호출 제한 10초 + 시계 오차)
+MATCH_SEC = 45  # 신규 주문의 요청 시각과 KIS 주문 시각의 최대 차이 (연결 10초 + 주문 응답 30초 + 시계 오차)
 
 
 def _recorded(connection, order_id) -> tuple[int, float]:

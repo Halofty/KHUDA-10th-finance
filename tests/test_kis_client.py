@@ -169,7 +169,10 @@ def test_server_that_never_answers_times_out_as_unknown(home, monkeypatch):
         monkeypatch.setitem(sys.modules, "kis_auth", ka)
         monkeypatch.setattr(sys, "path", list(sys.path))
         monkeypatch.setattr(client, "TIMEOUT", 0.1)
+        monkeypatch.setattr(client, "ORDER_TIMEOUT", 0.2)
         client.connect("demo")
+        assert ka.requests.get.keywords == {"timeout": 0.1}
+        assert ka.requests.post.keywords == {"timeout": (0.1, 0.2)}  # 주문은 응답만 더 오래 기다린다
         for post in (False, True):
             with pytest.raises(KisUnknown):
                 call(lambda: ka._url_fetch("/x", "T", "", {}, postFlag=post))
