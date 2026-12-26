@@ -80,7 +80,9 @@ def check_runs(connection, today, scheduled, notify):
     # runs에는 시간대 포함 ISO 문자열을 저장하므로 한국 날짜로 변환해 비교한다.
     # plan 모드도 성공하면 ok다. 성공한 trade만 사후 대조 기록을 남기므로 그 유무로 구별한다.
     runs = [row[0] for row in connection.execute(
+        # 코어-새틀라이트는 주문이 없는 날도 판단을 마쳤으면 ok다.
         "SELECT CASE WHEN status='ok' AND run_id NOT IN (SELECT run_id FROM reconciliations) "
+        "AND run_id NOT IN (SELECT run_id FROM kpi_run_contexts WHERE json_extract(policy, '$.strategy')='core_satellite') "
         "THEN 'plan_ok' ELSE status END FROM runs WHERE job='rebalance' AND date(started_at, '+09:00')=?",
         (prefix,),
     )]

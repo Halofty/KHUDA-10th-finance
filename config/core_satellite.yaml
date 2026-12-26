@@ -1,6 +1,9 @@
 # 코어-새틀라이트 운용 설정 (jobs/core_satellite.py). 기존 모멘텀 전략은 config/settings.yaml을 쓴다.
 # 전략 값(비중·종목 수·손절 등)은 전략팀이 관리하는 core_satellite/설정.py에 있다. 여기 적지 않는다.
 paper_only: true           # 이 줄이 있으면 --env live 실행을 거부한다
+strategy:
+  name: core_satellite
+  params: {rebalance: daily}   # 일일 점검이 매 거래일 실행 여부를 확인한다
 max_order_krw: 1500000     # 투자금 160만원의 코어 65%가 약 104만원. 투자금이 정해지면 같이 고친다
 max_daily_orders: 60       # 그날 모든 종목의 신규·취소 요청 합계
 fee_rate: 0.00015
@@ -14,4 +17,4 @@ execution:                 # 장중 매도(손절·교체). 종가 단일가 주
   recheck_before_retry: true
 notify:
   channel: slack
-  "on": [plan, order, fill, error, mismatch, skip, run_report, log]
+  "on": [plan, order, fill, error, mismatch, skip, daily_report, run_report, log, kpi_report]

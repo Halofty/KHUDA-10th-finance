@@ -486,6 +486,10 @@ def _daily_report(connection, day, environment, config, events, now):
     runs, observations, plans, orders, dispatch_rows, fills, unsettled = _day_data(connection, environment, day, now)
     scheduled = any(row["kind"] == "scheduled" and not row["trial"] and row["at"].date() == day for row in events)
     trade = next((row for row in runs if row["mode"] == "trade"), None)
+    # 코어-새틀라이트는 하루에 판단(settle) 실행 하나와 매도·매수 실행이 따로 있고, 목표 비중 대신 주문 수량을 낸다
+    core = [row for row in runs if json.loads(row["policy"]).get("strategy") == "core_satellite"]
+    decided = [row for row in core if row["mode"] == "trade" or row["status"] == "ok"]
+    trade = trade or next(iter(decided), None)
     trade_id = trade["run_id"] if trade else None
     incident_rows = [row for row in events if row["kind"] == "incident" and row["at"].date() == day]
     receipts = {(row["event_key"], row["trial"]): row["at"] for row in events if row["kind"] == "slack_received"}
@@ -556,6 +560,12 @@ def _daily_report(connection, day, environment, config, events, now):
     starting = _payload(_observation(observations, "initial_account", "trade", run_id=trade_id)) if trade_id else None
     initial = [row for row in plans if row["run_id"] == trade_id and row["initial_quantity"] is not None]
     objective, instruments, has_signal = _objective(connection, trade_id, starting)
+    if core:
+        # 다시 실행해 같은 주문을 새로 계획했으면 마지막 계획만 센다
+        initial = list({(row["ticker"], row["side"]): row for row in plans if row["initial_quantity"] is not None}.values())
+        objective = {(row["ticker"], row["side"]): (row["initial_quantity"], _amount(row["reference_price"]))
+                     for row in initial} if decided else None
+        instruments, has_signal = {row["ticker"] for row in initial}, bool(decided)
     fills_by_symbol = Counter()
     fill_rows = []
     for row in fills:
@@ -563,7 +573,9 @@ def _daily_report(connection, day, environment, config, events, now):
         fills_by_symbol[key] += row["quantity"]
         fill_rows.append((row["order_id"], *key, row["quantity"], row["price"]))
     if state == "pass":
-        result["07"] = average_slippage([row[1:] for row in fill_rows], books, settled=True,
+        # 종가 단일가 체결은 비교할 최우선 호가가 없으므로 뺀다
+        auction = {row["order_id"] for row in dispatch_rows if core and row["order_type"] == "market"}
+        result["07"] = average_slippage([row[1:] for row in fill_rows if row[0] not in auction], books, settled=True,
                                         maximum_bp=Decimal(str(thresholds["slippage_bp"])))
         result["09"] = completion_rate(objective, fills_by_symbol, settled=True,
                                        minimum=Decimal(str(thresholds["completion_pct"])))
@@ -580,8 +592,16 @@ def _daily_report(connection, day, environment, config, events, now):
     policy = json.loads(trade["policy"]) if trade else {}
     result["10"] = (_weight_error(starting, initial, policy, positions, valuation, config["portfolio_cash_field"],
                                    Decimal(str(thresholds["weight_error_pp"]))) if has_signal else Assessment("unmeasurable"))
+    if core and decided and not initial:
+        result["10"] = Assessment("not_applicable")  # 주문이 없는 날
 
     saved = _plan_saved_at(connection, runs)
+    if core:
+        stamps = [_stamp(row["planned_at"]) for row in _rows(connection, "SELECT i.planned_at FROM kpi_initial_plans i "
+                  "JOIN order_plans p USING (plan_id) JOIN kpi_run_contexts c USING (run_id) "
+                  "WHERE c.environment=? AND c.execution_date=?", (environment, day.isoformat()))]
+        stamps += [_stamp(row["finished_at"]) for row in decided if row["mode"] == "settle"]
+        saved = min((stamp for stamp in stamps if stamp is not None and stamp <= now), default=None)
     # 신호(targets)와 계획이 SQLite에 남았는지 최종 확인한다. signal_due를 정하면 그 시각까지 저장됐는지도 본다
     deadline = bounds["signal_due"] or bounds["daily_start"]
     in_time = saved is not None and (bounds["signal_due"] is None or saved <= deadline)
@@ -602,7 +622,8 @@ def _daily_report(connection, day, environment, config, events, now):
     unresolved = True if unsettled or result["03"].status == "fail" else False if state == "pass" and pre_active == pre_unknown == 0 else None
     if not scheduled:
         result["15"] = Assessment("unmeasurable")
-    elif objective == {} and not fills and _run_status(runs, "trade") == "ok":
+    elif objective == {} and not fills and (
+            _run_status(runs, "trade") or core and _run_status(runs, "settle")) == "ok":
         result["15"] = Assessment("not_applicable")
     elif now < bounds["daily_start"]:
         result["15"] = Assessment("provisional")

@@ -1,0 +1,12 @@
+[Unit]
+Description=KHUDA core-satellite daily orders
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@PROJECT@
+EnvironmentFile=-@PROJECT@/.env
+ExecCondition="@PROJECT@/.venv/bin/python" -m khuda_quant.market_day daily --env @ENV@ --settings config/core_satellite.yaml
+ExecStart="@PROJECT@/.venv/bin/python" -m jobs.core_satellite --env @ENV@@LIVE@ --mode trade --trigger scheduled
+TimeoutStopSec=300

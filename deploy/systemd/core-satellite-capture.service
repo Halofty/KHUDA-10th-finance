@@ -1,0 +1,12 @@
+[Unit]
+Description=KHUDA core-satellite after-auction KPI observations
+Wants=network-online.target
+After=network-online.target core-satellite.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=@PROJECT@
+EnvironmentFile=-@PROJECT@/.env
+ExecCondition="@PROJECT@/.venv/bin/python" -m khuda_quant.market_day daily --env @ENV@ --settings config/core_satellite.yaml
+ExecStart="@PROJECT@/.venv/bin/python" -m jobs.daily --env @ENV@ --settings config/core_satellite.yaml --trigger scheduled --capture pre-close
+TimeoutStopSec=300

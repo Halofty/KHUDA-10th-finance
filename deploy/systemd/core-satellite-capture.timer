@@ -1,0 +1,11 @@
+[Unit]
+Description=KHUDA core-satellite-capture schedule
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:36:00 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=core-satellite-capture.service
+
+[Install]
+WantedBy=timers.target

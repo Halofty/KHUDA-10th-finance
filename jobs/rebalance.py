@@ -918,6 +918,9 @@ def main(argv=None, *, services=None):
         parser.error("설정 또는 계획 입력 파일을 읽을 수 없습니다")
     if settings.get("paper_only") and args.env == "live":
         parser.error("모의 전용 설정을 실전 환경에서 사용할 수 없습니다")
+    if args.mode == "trade" and (ROOT / "core_satellite" / "상태" / args.env / "운용상태.json").exists():
+        # 이 전략은 목표에 없는 보유 종목을 모두 판다
+        parser.error("코어-새틀라이트가 운용 중인 계좌에서는 실행할 수 없습니다")
     if args.input:
         services = OfflinePlan(payload)
         # 로컬 입력 검증은 모의/실전 운영 DB와 별도 파일을 사용하고 알림도 화면에만 남긴다.

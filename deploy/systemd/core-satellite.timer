@@ -1,0 +1,14 @@
+[Unit]
+Description=KHUDA core-satellite schedule
+
+[Timer]
+# 15:05는 첫 실행이 실패했을 때, 15:33은 동시호가 중에 꺼졌을 때를 위한 재실행이다. 진행 중이거나 끝났으면 새 주문이 없다.
+OnCalendar=Mon..Fri *-*-* 15:00:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 15:05:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 15:33:00 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=core-satellite.service
+
+[Install]
+WantedBy=timers.target
