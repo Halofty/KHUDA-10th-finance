@@ -168,6 +168,16 @@ def test_weight_error_is_half_the_total_absolute_difference():
     assert report["metrics"]["10"]["value"] == 40 and report["metrics"]["10"]["status"] == "fail"
 
 
+def test_weight_error_uses_buys_recalculated_after_sells():
+    # 매도 전 현금 0원이라 최초 매수 계획은 0주, 매도 대금으로 다시 계산한 10주를 전량 매수했다. 계획대로 샀으므로 오차는 0
+    with closing(db.connect(":memory:")) as connection:
+        seed_round(connection, DAY, quantity=10)
+        connection.execute("UPDATE kpi_initial_plans SET quantity=0 "
+                           "WHERE plan_id IN (SELECT plan_id FROM order_plans WHERE side='buy')")
+        report = build_report(connection, "paper", DAY, DAY, configuration(), now=at(DAY, 16, 0))
+    assert report["metrics"]["10"]["value"] == 0 and report["metrics"]["10"]["status"] == "pass"
+
+
 def test_alert_receipt_has_no_deadline():
     with closing(db.connect(":memory:")) as connection:
         seed_round(connection, DAY)
