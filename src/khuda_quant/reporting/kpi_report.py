@@ -350,7 +350,8 @@ def _weight_error(starting, initial, policy, closing, values, cash_field, maximu
     plan = Counter(starting["positions"])
     actual = closing["positions"]
     for row in initial:
-        quantity, price = row["initial_quantity"], _amount(row["reference_price"])
+        # 매수는 매도 후 다시 계산한 수량(order_plans)과 비교한다. initial_quantity는 매도 대금이 들어오기 전 수량이다
+        quantity, price = row["quantity"], _amount(row["reference_price"])
         if quantity == 0:
             continue
         if not integer(quantity, 1) or price is None or price <= 0:
