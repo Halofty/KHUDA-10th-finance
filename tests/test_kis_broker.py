@@ -179,6 +179,16 @@ def test_stock_quote_has_no_nav_and_order_price_follows_stock_ticks():
     assert kis_broker.ioc_limit_price("sell", quote, "0.01") == 66600  # 66,528원 → 100원 단위 올림
 
 
+@pytest.mark.parametrize("fields, restricted", [
+    ({}, False), ({"mrkt_warn_cls_code": "01"}, False), ({"mrkt_warn_cls_code": "02"}, True), ({"mrkt_warn_cls_code": "03"}, True),
+    ({"mang_issu_cls_code": "Y"}, True), ({"sltr_yn": "Y"}, True), ({"iscd_stat_cls_code": "51"}, True)])
+def test_stock_quote_marks_stocks_not_to_buy(fields, restricted):
+    stock = pd.DataFrame([{"stck_prpr": "67200", "stck_mxpr": "87300", "stck_llam": "47100", "temp_stop_yn": "N",
+                           "iscd_stat_cls_code": "55", "aspr_unit": "100", "stck_sdpr": "67100", **fields}])
+    quote = kis_broker.parse_stock_quote("272210", stock, "2026-12-21")
+    assert quote["restricted"] is restricted and quote["base_price"] == 67100
+
+
 def test_quote_without_nav_has_no_gap():
     assert _quote(nav="")["nav_gap"] is None
 

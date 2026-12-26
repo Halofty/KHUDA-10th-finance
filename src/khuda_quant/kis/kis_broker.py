@@ -79,6 +79,12 @@ def _halted(s):
     return halted if halted or (stop == "N" and status.isdigit()) else None
 
 
+def _restricted(s) -> bool:
+    # 새로 사지 않을 종목: 관리종목(51), 투자위험(52·시장경고 03), 투자경고(53·시장경고 02), 정리매매
+    return (str(s.get("iscd_stat_cls_code")) in ("51", "52", "53") or s.get("mrkt_warn_cls_code") in ("02", "03")
+            or s.get("mang_issu_cls_code") == "Y" or s.get("sltr_yn") == "Y")
+
+
 def parse_quote(ticker: str, etf: pd.DataFrame, stock: pd.DataFrame, day: str) -> dict:
     e, s = etf.iloc[0], stock.iloc[0]
     price, nav = _num(e["stck_prpr"]), float(e["nav"] or 0)
@@ -98,6 +104,8 @@ def parse_stock_quote(ticker: str, stock: pd.DataFrame, day: str) -> dict:
         "ticker": ticker, "date": day, "price": _num(s["stck_prpr"]), "etf": False,
         "lower_limit": _num(s["stck_llam"]), "upper_limit": _num(s["stck_mxpr"]),
         "halted": _halted(s), "tick": _optional_int(s.get("aspr_unit")),
+        # base_price: 오늘의 기준가. 권리락·분할이면 전날 종가와 다르다 (코어-새틀라이트의 손절 확인용)
+        "restricted": _restricted(s), "base_price": _optional_int(s.get("stck_sdpr")),
     }
 
 
