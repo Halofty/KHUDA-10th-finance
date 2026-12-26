@@ -64,6 +64,9 @@ class CoreSatelliteRun:
         with db.transaction(self.connection):
             db.start_run(self.connection, run_id, self.now())
             kpi.save_run_context(self.connection, run_id, self.day, self.env, mode, settings, trigger=self.trigger)
+            # KPI와 일일 점검이 목표 비중 방식의 실행과 구분한다
+            self.connection.execute("UPDATE kpi_run_contexts SET policy=json_set(policy, '$.strategy', 'core_satellite') "
+                                    "WHERE run_id=?", (run_id,))
         return _Run(self.connection, run_id, self.day, settings, self.services, self.notifier, self.stop_path, self.clock)
 
     def wait_until(self, moment):
@@ -138,8 +141,12 @@ class CoreSatelliteRun:
         self.reports.append(run_id)
         run.targets = [{"ticker": order["ticker"], "target_weight": 1.0} for order in orders]  # 매수 대상 확인용. 비중은 쓰지 않는다
         try:
+            started = self.now()
             before = run.before = run.account(snapshot=True)
+            observed = self.now()
             quotes = {order["ticker"]: self.services.quote(order["ticker"]) for order in orders}
+            kpi.record_observation(self.connection, run_id, "initial_account", started, observed, payload={
+                "positions": before["positions"], "cash": before["cash"]})  # KPI 10의 주문 전 잔고
             run.market = {"quotes": quotes, "data_problems": []}  # 데이터 문제는 전략이 E01~E03으로 먼저 걸렀다
             plans = []
             for order in orders:
@@ -236,10 +243,10 @@ def run_core_satellite(services, adapter, *, settings, db_path, lock_path, stop_
             return RunResult(run_id, "locked", "EXECUTION_LOCKED"), []
         with db.transaction(connection):
             db.fail_interrupted_runs(connection, run_id, work.now())
-        work.main = work.begin(run_id, "plan", settings)
+        work.main = work.begin(run_id, "settle", settings)  # 이전 주문 정리와 오늘의 판단
         status, reason = "ok", None
         try:
-            _check_policy({**settings, "strategy": {"name": "core_satellite"}})
+            _check_policy(settings)
             if services.broker_env != KIS_ENV[env]:
                 raise StopRun("BROKER_ENV_MISMATCH", "failed")
             work.execute(mode, amount)

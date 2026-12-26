@@ -1,0 +1,13 @@
+[Unit]
+Description=KHUDA core-satellite-data schedule
+
+[Timer]
+# 13:00은 아침 갱신이 실패했을 때를 위한 재실행이다.
+OnCalendar=Mon..Fri *-*-* 08:00:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 13:00:00 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=core-satellite-data.service
+
+[Install]
+WantedBy=timers.target

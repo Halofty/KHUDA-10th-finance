@@ -182,6 +182,16 @@ journalctl --user -u rebalance.service -n 30
 journalctl --user -u rebalance-settle.service -n 30
 ```
 
+코어-새틀라이트 전략으로 바꿀 때는 아래 순서로 한다. 설치 스크립트가 기존 예약을 끈다.
+
+```bash
+bash deploy/systemd/install-core-satellite.sh paper                                      # 예약 교체
+uv run --env-file .env python -m jobs.core_satellite_data                                 # 전 거래일까지 데이터 갱신
+uv run --env-file .env python -m jobs.core_satellite --mode start --amount 1600000        # 거래일 15:00~15:19, 첫 매수
+uv run --env-file .env python -m jobs.core_satellite --mode liquidate                     # 종료할 때 (같은 시간대)
+systemctl --user disable --now core-satellite{,-data,-capture,-daily}.timer               # 종료 다음 날, 예약 끄기
+```
+
 로그아웃 후 실행 및 재부팅 검증, 최종 전략·한도와 실전 전환은 팀의 후속 확인 범위다.
 연결 점검의 상세 수정 사항은 `docs/flow-check.md`와 `docs/progress.md`를 참고한다.
 

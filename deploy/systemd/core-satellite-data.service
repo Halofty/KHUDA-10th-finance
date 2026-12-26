@@ -1,0 +1,11 @@
+[Unit]
+Description=KHUDA core-satellite KRX data refresh
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@PROJECT@
+EnvironmentFile=-@PROJECT@/.env
+ExecStart="@PROJECT@/.venv/bin/python" -m jobs.core_satellite_data --env @ENV@
+TimeoutStopSec=300
