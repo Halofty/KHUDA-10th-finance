@@ -41,13 +41,14 @@ class World:
     def quote(self, ticker):
         if ticker in self.failing:
             raise TimeoutError
-        return self.broker.quote(ticker)
+        return {**self.broker.quote(ticker), "base_price": 10000}
 
     @property
     def adapter(self):
         income = pd.DataFrame({"code": CODES, "end": pd.Timestamp("2026-09-30"), "avail": pd.Timestamp("2026-11-14"),
                                "v": np.arange(1, 31) * 1e9})
-        return CoreSatellite(self.folder / "상태", self.quote, data=self.data, income=income)
+        return CoreSatellite(self.folder / "상태", self.quote, data=self.data, income=income,
+                             closes=dict.fromkeys(CODES, 10000))
 
     def at(self, day):
         self.now = datetime(day.year, day.month, day.day, 15, 0, 5, tzinfo=KST)
