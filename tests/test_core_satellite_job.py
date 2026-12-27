@@ -30,12 +30,21 @@ class Broker(KisDouble):
     """시장가는 종가 단일가로 보고 15:30에 체결한다."""
 
     def __init__(self, clock, market):
-        super().__init__(clock, cash=1_700_000)
+        super().__init__(clock, cash=2_000_000)
         self.market, self.waiting, self.halted, self.base = market, [], set(), {}
         self.reject, self.no_reply, self.placed = set(), set(), []
 
     def _price(self, ticker):
         return self.market[ticker]
+
+    def cash_available(self, ticker):  # 시장가 매수는 상한가만큼 묶인다
+        self._auction()
+        return self.cash - sum(order["remaining_qty"] * self.quote(order["ticker"])["upper_limit"]
+                               for order in self.waiting if order["side"] == "buy")
+
+    def order_book(self, ticker):
+        now, price = self.clock(), self._price(ticker)
+        return {"bid": price, "ask": price, "exchange_time": f"{now:%H%M%S}", "received_at": now.isoformat()}
 
     def _auction(self):
         if self.clock().time() < time(15, 30):
@@ -142,7 +151,9 @@ def started(world):
 
 def test_whole_life_from_start_to_liquidation(world):
     assert world.run(DAY1, "start") == ("ok", None), world.alerts
-    assert len(world.broker.placed) == 8 and {(side, kind) for _, side, kind, _ in world.broker.placed} == {("buy", "market")}
+    assert len(world.broker.placed) == 8 and world.broker.placed[0][:3] == (CORE, "buy", "ioc_limit")
+    assert world.broker.placed[0][3] < time(15, 1) and not any("줄임" in alert for alert in world.alerts)
+    assert {(side, kind) for _, side, kind, _ in world.broker.placed[1:]} == {("buy", "market")}
     assert world.now.time() >= time(15, 30) and world.same() and not world.broker.cancels
 
     world.broker.placed.clear()
@@ -179,7 +190,7 @@ def test_killed_during_auction_keeps_orders_and_rerun_applies_them(world):
             raise KeyboardInterrupt
     world.on_sleep = kill
     assert world.run(DAY1, "start") == ("failed", "INTERRUPTED")
-    assert len(world.broker.waiting) == 8 and not world.broker.cancels
+    assert len(world.broker.waiting) == 7 and not world.broker.cancels
     world.on_sleep = None
     assert world.run(DAY1, at=time(15, 26)) == ("ok", None), world.alerts
     assert len(world.broker.orders) == 8 and not world.broker.cancels and world.same() and not world.unresolved()
@@ -191,7 +202,7 @@ def test_stop_file_cancels_waiting_auction_orders(world):
             (world.folder / "STOP").touch()
     world.on_sleep = stop
     world.run(DAY1, "start")
-    assert len(world.broker.cancels) == 8 and not any(world.broker.held.values()) and world.same()
+    assert len(world.broker.cancels) == 7 and {t for t, q in world.broker.held.items() if q} == {CORE}
 
 
 def test_one_rejected_buy_does_not_stop_the_others(world):
@@ -247,3 +258,53 @@ def test_ex_rights_drop_is_held_until_a_person_corrects_the_holding(started):
 def test_no_new_decision_when_too_late_for_intraday_sells(started):
     started.market[started.ticker] = 8500
     assert started.run(DAY2, at=time(15, 12)) == ("failed", "OUTSIDE_ORDER_WINDOW") and not started.broker.placed
+
+
+def test_short_cash_cuts_every_stock_to_the_same_amount(world):
+    world.broker.cash = 1_600_000
+    assert world.run(DAY1, "start") == ("ok", None), world.alerts
+    amounts = {q * world.market[t] for t, q in world.state()["보유"].items()}
+    assert len(world.state()["보유"]) == 7 and len(amounts) == 1 and world.same()
+    assert any("줄임" in alert for alert in world.alerts) and not any("거절" in alert for alert in world.alerts)
+
+
+def test_no_cash_left_buys_only_the_core(world):
+    world.broker.cash = 1_100_000
+    assert world.run(DAY1, "start") == ("ok", None), world.alerts
+    assert [row[0] for row in world.broker.placed][:1] == [CORE] and world.same() and not world.unresolved()
+
+
+def test_start_waits_until_three_and_late_start_buys_core_at_the_close(world, tmp_path):
+    assert world.run(DAY1, "start", at=time(14, 0)) == ("ok", None), world.alerts
+    assert world.broker.placed[0][0] == CORE and world.broker.placed[0][3] >= time(15)
+    late = World(tmp_path / "late")
+    late.folder.mkdir()
+    assert late.run(DAY1, "start", at=time(15, 19, 30)) == ("ok", None), late.alerts
+    assert late.broker.placed[0][:3] == (CORE, "buy", "market") and late.same()
+
+
+def test_killed_after_core_buy_continues_with_the_rest(world):
+    def kill():
+        if world.broker.placed:
+            raise KeyboardInterrupt
+    world.on_sleep = kill
+    assert world.run(DAY1, "start") == ("failed", "INTERRUPTED")
+    world.on_sleep = None
+    assert world.run(DAY1, at=time(15, 5)) == ("ok", None), world.alerts
+    assert [row[0] for row in world.broker.placed].count(CORE) == 1 and len(world.broker.orders) == 8 and world.same()
+
+
+@pytest.mark.parametrize("cash", (0, 50_000, 300_000, 600_000, 900_000, 5_000_000))
+def test_fit_cash_keeps_the_total_within_cash_and_the_same_cap(cash):
+    price = {CORE: 81_495, "A": 61_300, "B": 9_870, "C": 1_234}
+    quotes = {t: {"price": p, "upper_limit": int(p * 1.33)} for t, p in price.items()}
+    orders = [{"ticker": t, "quantity": q} for t, q in ((CORE, 2), ("A", 1), ("B", 8), ("C", 64))]
+    got = {row["ticker"]: row["quantity"] for row in job.fit_cash(orders, quotes, cash)}
+    assert sum(q * quotes[t]["upper_limit"] for t, q in got.items()) <= cash * 0.99
+    assert all(0 <= got[o["ticker"]] <= o["quantity"] for o in orders)
+    cap = max(got[t] * price[t] for t in "ABC")
+    for order in orders[1:]:  # 줄어든 종목은 1주만 더 사도 공통 금액을 넘는다
+        t = order["ticker"]
+        assert got[t] == order["quantity"] or (got[t] + 1) * price[t] > cap
+    if cash == 5_000_000:
+        assert all(got[o["ticker"]] == o["quantity"] for o in orders)

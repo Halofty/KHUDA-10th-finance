@@ -90,7 +90,8 @@ def ops(tmp_path, monkeypatch):
 def test_kpi_covers_start_quiet_day_and_exchange_day(ops):
     status, metrics, alerts = ops.day(DAY1, "start")
     assert not alerts and {status[key] for key in ("01", "02", "03", "05", "06", "09", "10", "11", "12", "15")} == {"pass"}, metrics
-    assert metrics["09"]["value"] == 100 and status["07"] == status["08"] == "not_applicable"
+    assert metrics["09"]["value"] == 100 and status["08"] == "not_applicable"
+    assert status["07"] == "pass" and metrics["07"]["value"] == 0  # 장중에 산 KODEX 200만 잰다
 
     status, metrics, alerts = ops.day(DAY2)  # 주문이 없는 날
     assert not alerts and {status[key] for key in ("01", "02", "03", "11")} == {"pass"}, metrics
