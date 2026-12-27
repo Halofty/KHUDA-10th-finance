@@ -1,10 +1,11 @@
 """코어-새틀라이트 하루 실행 [운용]. 전략(core_satellite/)이 낸 주문을 기존 주문·복구·대조 기능으로 보낸다.
 
 --mode trade      거래일 15:00에 한 번. 손절·교체 매도 → 15:20 종가 매수 → 15:30 이후 체결 반영까지 한 프로세스가 한다
---mode start      운용 시작 (--amount 투자금). 첫 매수도 종가 단일가로 낸다
+--mode start      운용 시작 (--amount 투자금). KODEX 200은 15:00에 지정가로, 개별주는 종가 단일가로 산다
 --mode liquidate  운용 종료. 모두 종가 단일가로 판다
 
 - 중간에 꺼지면 같은 명령을 다시 실행한다. 이미 보낸 주문은 다시 보내지 않고, 이어서 할 일이 없으면 그대로 끝난다.
+- 시장가 매수는 상한가만큼 돈이 묶인다. 종가 매수의 상한가 합계가 주문 가능 금액을 넘으면 같은 금액씩 줄여 산다.
 - 전략 오류(E01~E04 등)·미확정 주문·잔고 불일치면 주문 없이 멈추고 알린다.
 - 기존 jobs.rebalance와 같은 DB·실행 잠금을 쓴다. 기존 모멘텀은 목표에 없는 보유 종목을 모두 팔므로 같은 계좌에서 함께 돌리지 않는다."""
 
@@ -35,7 +36,28 @@ DAILY_UNTIL = time(15, 10)  # 이 뒤에는 새 판단을 하지 않는다. 장�
 INTRADAY = "09:15~15:19"
 CLOSING = "15:20~15:29"  # 종가 단일가 접수. 15:30에 한꺼번에 체결된다
 AUCTION_START, AUCTION_DONE = time(15, 20), time(15, 30, 40)
+CORE_START, INTRADAY_END = time(15, 0), time(15, 19)  # KODEX 200 매수는 15:00부터 장중 지정가로 낸다
 POLL_SEC = 10
+CASH_USE_PCT = 99  # 주문 가능 금액 중 쓰는 비율(%). 나머지는 수수료·반올림 몫
+
+
+def fit_cash(orders, quotes, cash):
+    """시장가 매수의 상한가 합계가 cash를 넘지 않게 수량을 줄인다. KODEX 200 몫을 먼저 떼고, 개별주는 종목당 금액 상한을 똑같이 낮춘다."""
+    room, result = int(cash * CASH_USE_PCT // 100), {}
+    price = {order["ticker"]: int(quotes[order["ticker"]]["price"]) for order in orders}
+    upper = {order["ticker"]: int(quotes[order["ticker"]]["upper_limit"]) for order in orders}
+    for order in orders:
+        if order["ticker"] == CORE:
+            result[CORE] = min(order["quantity"], max(room, 0) // upper[CORE])
+            room -= result[CORE] * upper[CORE]
+    wanted = {order["ticker"]: order["quantity"] for order in orders if order["ticker"] != CORE}
+    # 수량이 바뀌는 금액만 큰 것부터 넣어 보고, 처음으로 합계가 들어가는 금액을 쓴다
+    for budget in sorted({n * price[t] for t, most in wanted.items() for n in range(1, most + 1)} | {0}, reverse=True):
+        fitted = {t: min(most, budget // price[t]) for t, most in wanted.items()}
+        if budget == 0 or sum(n * upper[t] for t, n in fitted.items()) <= room:
+            result.update(fitted)
+            break
+    return [{**order, "quantity": result[order["ticker"]]} for order in orders]
 
 
 class Services(KisServices):
@@ -99,6 +121,12 @@ class CoreSatelliteRun:
             last, orders, ordered = self.adapter.progress()
             if orders:
                 if ordered == self.day.isoformat():
+                    core = [{**order, "close": False} for order in self.adapter.unsent(self.connection)
+                            if order["ticker"] == CORE and order["side"] == "buy"]
+                    if core and self.now().time() < INTRADAY_END:
+                        self.wait_until(CORE_START)
+                        self.send(core)
+                    # 장중에 보내지 못한 KODEX 200은 여기 남아 종가에 함께 나간다
                     self.send(self.adapter.unsent(self.connection))
                 self.take(self.adapter.apply_fills(self.connection))
                 continue
@@ -127,7 +155,7 @@ class CoreSatelliteRun:
         closing_auction = orders[0]["close"]  # 한 묶음은 모두 장중이거나 모두 종가다
         if closing_auction:
             self.wait_until(AUCTION_START)
-        elif self.now().time() >= time(15, 19):
+        elif self.now().time() >= INTRADAY_END:
             return
         if closing_auction and self.now().time() >= time(15, 29):
             return
@@ -148,6 +176,13 @@ class CoreSatelliteRun:
             kpi.record_observation(self.connection, run_id, "initial_account", started, observed, payload={
                 "positions": before["positions"], "cash": before["cash"]})  # KPI 10의 주문 전 잔고
             run.market = {"quotes": quotes, "data_problems": []}  # 데이터 문제는 전략이 E01~E03으로 먼저 걸렀다
+            if closing_auction and orders[0]["side"] == "buy":
+                fitted = fit_cash(orders, quotes, before["cash_available"])
+                cut = [f'{old["ticker"]} {old["quantity"]}→{new["quantity"]}주' for old, new in zip(orders, fitted)
+                       if old["quantity"] != new["quantity"]]
+                if cut:
+                    self.notifier.send("plan", "주문 가능 금액이 모자라 종가 매수 수량을 줄임: " + ", ".join(cut))
+                orders = [order for order in fitted if order["quantity"]]
             plans = []
             for order in orders:
                 limit = None if closing_auction else ioc_limit_price(order["side"], quotes[order["ticker"]], execution["limit_band"])
@@ -179,7 +214,12 @@ class CoreSatelliteRun:
         db.finish_run(self.connection, run_id, "ok", self.now())
 
     def passes(self, run, plan):
-        if not run.gate([plan], run.account(ticker=plan["ticker"] if plan["side"] == "buy" else None), fresh=True):
+        account = run.account(ticker=plan["ticker"] if plan["side"] == "buy" else None)
+        if (plan["side"] == "buy" and plan["limit_price"] is None
+                and plan["quantity"] * int(run.market["quotes"][plan["ticker"]]["upper_limit"]) > account["cash_available"]):
+            self.notifier.send("skip", f'{plan["ticker"]} 상한가 기준 주문 가능 금액 부족, 보내지 않음')
+            return False
+        if not run.gate([plan], account, fresh=True):
             return plan["ticker"] not in run.deferred_tickers
         if os.path.lexists(self.stop_path):
             raise StopRun("STOP_FILE", "failed")

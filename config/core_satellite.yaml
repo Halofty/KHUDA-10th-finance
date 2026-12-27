@@ -4,7 +4,7 @@ paper_only: true           # 이 줄이 있으면 --env live 실행을 거부한
 strategy:
   name: core_satellite
   params: {rebalance: daily}   # 일일 점검이 매 거래일 실행 여부를 확인한다
-max_order_krw: 1500000     # 투자금 160만원의 코어 65%가 약 104만원. 투자금이 정해지면 같이 고친다
+max_order_krw: 5000000     # 주문 1건 한도. 투자금 약 750만원(코어 65%)까지 그대로 쓴다. 실제 투자금은 start의 --amount로 정한다
 max_daily_orders: 60       # 그날 모든 종목의 신규·취소 요청 합계
 fee_rate: 0.00015
 sell_tax_rate: 0.002
