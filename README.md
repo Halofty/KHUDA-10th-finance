@@ -188,7 +188,7 @@ journalctl --user -u rebalance-settle.service -n 30
 ```bash
 bash deploy/systemd/install-core-satellite.sh paper                                      # 예약 교체
 uv run --env-file .env python -m jobs.core_satellite_data                                 # 전 거래일까지 데이터 갱신
-uv run --env-file .env python -m jobs.core_satellite --mode start --amount 1600000        # 거래일 15:00~15:19, KODEX 200은 바로 지정가, 개별주는 종가
+uv run --env-file .env python -m jobs.core_satellite --mode start --amount 1600000        # 거래일 14:50쯤. KODEX 200은 15:00 지정가, 개별주는 종가
 uv run --env-file .env python -m jobs.core_satellite --mode liquidate                     # 종료할 때 (같은 시간대)
 systemctl --user disable --now core-satellite{,-data,-capture,-daily}.timer               # 종료 다음 날, 예약 끄기
 ```
