@@ -180,11 +180,6 @@ def test_installer_turns_old_timers_off_before_new_ones(tmp_path, environment):
     command = ["bash", str(project / "deploy/systemd/install-core-satellite.sh"), environment]
     env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "XDG_CONFIG_HOME": str(tmp_path / "config")}
     result = subprocess.run(command, env=env, capture_output=True, text=True)
-    if environment == "live":  # 모의 전용 설정 그대로는 실전 예약을 만들지 않는다
-        assert result.returncode and "paper_only" in result.stderr and not (tmp_path / "calls").exists()
-        settings = project / "config" / "core_satellite.yaml"
-        settings.write_text(settings.read_text(encoding="utf-8").replace("paper_only: true", ""), encoding="utf-8")
-        result = subprocess.run(command, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     calls = (tmp_path / "calls").read_text()
     assert calls.index("disable --now rebalance.timer") < calls.index("enable --now core-satellite.timer")

@@ -193,6 +193,16 @@ uv run --env-file .env python -m jobs.core_satellite --mode liquidate           
 systemctl --user disable --now core-satellite{,-data,-capture,-daily}.timer               # 종료 다음 날, 예약 끄기
 ```
 
+모의에서 실계좌로 바꿀 때는 `.env`에 실계좌 값(`KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCT_STOCK`)을 넣고 입금한 뒤 아래 순서로 한다. 하기 전까지는 모의 운용이 그대로 이어진다.
+DB(`data/operations-live.sqlite3`)와 전략 상태(`core_satellite/상태/live`)는 새로 만들어지므로 옮기지 않는다. 모의 보유는 넘어가지 않고 실계좌에서 처음부터 산다.
+예약은 한 환경만 켤 수 있어 모의 예약은 실계좌 예약으로 바뀐다. 모의로 되돌리려면 `paper`로 다시 설치한다.
+
+```bash
+uv run --env-file .env python -m khuda_quant.kis.kis_broker real                          # 조회만. 잔고와 매수 가능 금액 확인
+bash deploy/systemd/install-core-satellite.sh live                                        # 예약을 실계좌로 교체
+uv run --env-file .env python -m jobs.core_satellite --env live --confirm-live --mode start --amount 금액   # 거래일 15:00 전. 실제 주문
+```
+
 로그아웃 후 실행 및 재부팅 검증, 최종 전략·한도와 실전 전환은 팀의 후속 확인 범위다.
 연결 점검의 상세 수정 사항은 `docs/flow-check.md`와 `docs/progress.md`를 참고한다.
 
