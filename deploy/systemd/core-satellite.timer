@@ -2,9 +2,12 @@
 Description=KHUDA core-satellite schedule
 
 [Timer]
-# 15:05는 첫 실행이 실패했을 때, 15:33은 동시호가 중에 꺼졌을 때를 위한 재실행이다. 진행 중이거나 끝났으면 새 주문이 없다.
+# 15:05·15:10·15:15·15:24는 앞 실행이 실패했을 때(12/28 모의: 15:00·15:05 조회 시간 초과), 15:33은 동시호가 중에 꺼졌을 때를 위한 재실행이다. 진행 중이거나 끝났으면 새 주문이 없다.
 OnCalendar=Mon..Fri *-*-* 15:00:00 Asia/Seoul
 OnCalendar=Mon..Fri *-*-* 15:05:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 15:10:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 15:15:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 15:24:00 Asia/Seoul
 OnCalendar=Mon..Fri *-*-* 15:33:00 Asia/Seoul
 AccuracySec=1s
 Persistent=false

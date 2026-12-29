@@ -149,6 +149,21 @@ def started(world):
     return world
 
 
+def test_start_before_deposit_saves_nothing_and_can_start_later(world):
+    world.broker.cash = 1_599_999
+    assert world.run(DAY1, "start") == ("failed", "CASH_BELOW_AMOUNT")
+    assert not world.broker.placed and world.adapter().progress()[0] is None
+    world.broker.cash = 2_000_000
+    assert world.run(DAY1, "start") == ("ok", None), world.alerts
+
+
+def test_live_needs_both_flags(monkeypatch, capsys):
+    monkeypatch.setattr(job, "run_core_satellite", lambda *_, **__: pytest.fail("주문 실행까지 가면 안 된다"))
+    with pytest.raises(SystemExit):
+        job.main(["--env", "live"])
+    assert "--confirm-live" in capsys.readouterr().err
+
+
 def test_whole_life_from_start_to_liquidation(world):
     assert world.run(DAY1, "start") == ("ok", None), world.alerts
     assert len(world.broker.placed) == 8 and world.broker.placed[0][:3] == (CORE, "buy", "ioc_limit")
@@ -269,7 +284,9 @@ def test_short_cash_cuts_every_stock_to_the_same_amount(world):
 
 
 def test_no_cash_left_buys_only_the_core(world):
-    world.broker.cash = 1_100_000
+    def withdraw():  # 시작한 뒤 15:00을 기다리는 동안 돈이 빠졌다
+        world.broker.cash, world.on_sleep = 1_100_000, None
+    world.on_sleep = withdraw
     assert world.run(DAY1, "start") == ("ok", None), world.alerts
     assert [row[0] for row in world.broker.placed][:1] == [CORE] and world.same() and not world.unresolved()
 

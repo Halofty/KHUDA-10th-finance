@@ -16,6 +16,7 @@
 #    vendor 파일은 고치지 않는다. vendor 함수는 호출할 때마다 ka._url_fetch를 찾으므로 감싼 함수가 쓰인다.
 #    - lock으로 한 번에 하나씩, 최소 간격(INTERVAL: demo 1초, real 1/15초)을 지킨다. 연속조회 다음 페이지도 포함
 #    - 조회(GET): EGW00201·EGW00215(초당 호출 초과)이면 1초 쉬고 다시 (최대 RATE_LIMIT_RETRIES번)
+#      응답 없음(시간 초과·연결 끊김)도 같은 횟수만큼 다시 (모의 15:00 실행이 잔고 조회 한 번의 시간 초과로 멈춤, 26.12.28)
 #    - 주문(POST): 자동 재시도 안 함
 #
 # 5. call(fn, **kwargs): vendor 함수를 실행하고, 실패면 KisError를 낸다.
@@ -141,7 +142,15 @@ def limit_fetch(fetch, interval):
                 if wait > 0:
                     time.sleep(wait)
                 last_at[0] = time.monotonic()
-                res = fetch(api_url, ptr_id, tr_cont, params, appendHeaders, postFlag, hashFlag)
+                try:
+                    res = fetch(api_url, ptr_id, tr_cont, params, appendHeaders, postFlag, hashFlag)
+                except requests.RequestException as error:
+                    # 응답 없는 조회는 다시 해도 안전하다. 주문은 접수됐을 수 있어 그대로 올려 보낸다
+                    if postFlag or attempt == RATE_LIMIT_RETRIES:
+                        raise
+                    logging.warning("KIS 조회 응답 없음(%s) — 1초 쉬고 다시: %s", type(error).__name__, api_url)
+                    time.sleep(1)
+                    continue
                 # 주문(postFlag)은 재전송하지 않고, 조회만 초당 제한에 걸렸을 때 쉬고 다시
                 code = _rate_limited(res)
                 if postFlag or not code or attempt == RATE_LIMIT_RETRIES:

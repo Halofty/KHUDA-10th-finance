@@ -130,6 +130,31 @@ def test_query_retries_on_rate_limit_but_order_does_not(clock, rejected):
     assert sent == [True]
 
 
+def test_query_retries_when_no_response_but_order_does_not(clock):
+    import requests
+
+    def make(failures):
+        sent = []
+
+        def fetch(*args):
+            sent.append(args[5])
+            if len(sent) <= failures:
+                raise requests.ReadTimeout
+            return FakeResp()
+        return limit_fetch(fetch, 0), sent
+
+    limited, sent = make(2)
+    assert limited("/q", "T", "", {}).isOK() and sent == [False] * 3
+    limited, sent = make(99)
+    with pytest.raises(requests.ReadTimeout):  # 계속 응답이 없으면 정해진 횟수만 하고 멈춘다
+        limited("/q", "T", "", {})
+    assert len(sent) == client.RATE_LIMIT_RETRIES + 1
+    limited, sent = make(1)
+    with pytest.raises(requests.ReadTimeout):  # 주문은 접수됐을 수 있어 다시 보내지 않는다
+        limited("/o", "T", "", {}, postFlag=True)
+    assert sent == [True]
+
+
 def test_call_raises_when_vendor_swallowed_error(clock, caplog):
     fetch, _ = make_fetch([FakeResp(False, "EGW00123", "기간이 만료된 token")])
     limited = limit_fetch(fetch, 0)
@@ -170,6 +195,7 @@ def test_server_that_never_answers_times_out_as_unknown(home, monkeypatch):
         monkeypatch.setattr(sys, "path", list(sys.path))
         monkeypatch.setattr(client, "TIMEOUT", 0.1)
         monkeypatch.setattr(client, "ORDER_TIMEOUT", 0.2)
+        monkeypatch.setattr(client, "RATE_LIMIT_RETRIES", 0)
         client.connect("demo")
         assert ka.requests.get.keywords == {"timeout": 0.1}
         assert ka.requests.post.keywords == {"timeout": (0.1, 0.2)}  # 주문은 응답만 더 오래 기다린다

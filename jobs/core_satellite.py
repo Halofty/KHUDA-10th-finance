@@ -134,6 +134,9 @@ class CoreSatelliteRun:
                 requested = True
                 if self.now().time() >= AUCTION_START:
                     raise StopRun("OUTSIDE_ORDER_WINDOW", "failed")
+                # 입금 전에 시작하면 0주 체결인 채로 운용이 시작된다
+                if mode == "start" and self.services.account((CORE,))["cash_available"] < amount:
+                    raise StopRun("CASH_BELOW_AMOUNT", "failed")
                 self.take(self.adapter.start(amount, self.day) if mode == "start" else self.adapter.liquidate(self.day))
             elif last is None:
                 if mode == "trade":
