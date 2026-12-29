@@ -45,7 +45,7 @@
 config/                 휴장일(krx_holidays.toml), 운용 설정·확정 전략(settings.yaml)
 deploy/systemd/         service, timer, 설치 스크립트
 docs/                   구현 계획(planning.md), 진행 기록(progress.md), 전체 흐름 점검·남은 일(flow-check.md), 전략 요구사항(strategy-requirements.md), 주문 장애 재현·실전 전환 점검표(order-checklist.md), architecture/(구조도·설계 문서)
-jobs/                   실행 진입점: fetch_prices·backtest(연구), rebalance·daily·resolve_reconciliation(운용)
+jobs/                   실행 진입점: fetch_prices·backtest(연구), rebalance·daily·resolve_reconciliation(운용), dashboard(운용 현황 화면, 보기 전용)
 tests/                  pytest
 data/market/            Parquet 시세 raw/(원본)·std/(표준) (커밋 안 함)
 src/khuda_quant/
@@ -201,6 +201,13 @@ DB(`data/operations-live.sqlite3`)와 전략 상태(`core_satellite/상태/live`
 uv run --env-file .env python -m khuda_quant.kis.kis_broker real                          # 조회만. 잔고와 매수 가능 금액 확인
 bash deploy/systemd/install-core-satellite.sh live                                        # 예약을 실계좌로 교체
 uv run --env-file .env python -m jobs.core_satellite --env live --confirm-live --mode start --amount 금액   # 거래일 15:00 전. 실제 주문
+```
+
+성과는 보기 전용 대시보드로 본다. 주문·KIS 호출·기록 수정 기능이 없고, 서버의 localhost에서만 열린다.
+
+```bash
+bash deploy/systemd/install-dashboard.sh paper                                            # 서버에서 켜 두기 (실계좌는 live)
+ssh -N -L 8787:localhost:8787 사용자@서버                                                  # 내 컴퓨터에서 연결한 뒤 http://localhost:8787
 ```
 
 로그아웃 후 실행 및 재부팅 검증, 최종 전략·한도와 실전 전환은 팀의 후속 확인 범위다.
