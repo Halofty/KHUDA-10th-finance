@@ -1,0 +1,11 @@
+[Unit]
+Description=KHUDA core-satellite read-only dashboard
+
+[Service]
+WorkingDirectory=@PROJECT@
+ExecStart="@PROJECT@/.venv/bin/python" -m jobs.dashboard --env @ENV@
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
